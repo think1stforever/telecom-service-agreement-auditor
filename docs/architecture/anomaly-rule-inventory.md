@@ -36,8 +36,8 @@ Detection reconciles **four circuit views** — **Expected** (`SA_SERVICE_ORDER`
 | `DOUBLE_REIMBURSEMENT` | `four_way_rules.py` (`detect_usac_reimbursement_anomalies`) | `rule` | `critical` | Multiple `USAC_CREDIT` rows for same circuit and period |
 | `CREDIT_VS_INVOICE_MISMATCH` | `four_way_rules.py` (`detect_usac_reimbursement_anomalies`) | `rule` | `high` | `credit_amount` diverges from invoice credit / billed charge beyond tolerance |
 | `ORPHAN_CREDIT` | `four_way_rules.py` (`detect_usac_reimbursement_anomalies`) | `rule` | `medium` | `USAC_CREDIT` with no matching `SA_INVOICE_CHARGE` or inventory circuit |
-| **Match Confidence Gate** | `four_way_rules.py` (`compute_match_confidence`) | governance | score `0.0–1.0` | Weighted `+0.40` circuit, `+0.20` provider, `+0.15` bandwidth, `+0.15` location, `+0.10` amount; auto-approve `>= 0.85` |
-| **Extraction Review Gate** | `four_way_rules.py` (`evaluate_extraction_gate`) | governance | `needs_review` + `DATA_QUALITY_EXCEPTION` | Triggers when `extraction_confidence < 0.75` (`extraction_review_threshold`) |
+| **Match Confidence Gate** | `four_way_rules.py` (`compute_match_confidence`) | governance | score `0.0–1.0` | Weighted `+0.40` circuit, `+0.20` provider, `+0.15` bandwidth, `+0.15` location, `+0.10` amount; auto-approve `>= 0.95` |
+| **Extraction Review Gate** | `four_way_rules.py` (`evaluate_extraction_gate`) | governance | `needs_review` + `DATA_QUALITY_EXCEPTION` | Triggers when `extraction_confidence < 0.95` (`extraction_review_threshold`) |
 
 ---
 
@@ -148,8 +148,8 @@ Implemented in [`db/snowpark/procedures/four_way_rules.py`](../../db/snowpark/pr
 
 ### Governance & Scoring Helpers
 - **`classify_price_variance_severity`:** Applies `SA_RULE_CONFIG` tiers (`5%` low, `15%` medium, `30%` high, `50%` critical) to positive overbilling deltas while capping underbilling at `underbilling_severity = 'low'` and annotating `billing_direction`.
-- **`compute_match_confidence`:** Computes a bounded `[0.0, 1.0]` weighted confidence score (`+0.40` normalized `circuit_id`, `+0.20` `provider`, `+0.15` `bandwidth`, `+0.15` normalized `location`, `+0.10` `amount` tolerance), gating automated anomaly closure at `>= 0.85` (`match_auto_approve_threshold`).
-- **`evaluate_extraction_gate`:** Inspects `extraction_confidence` against `extraction_review_threshold` (`0.75`); scores below threshold set `extraction_status = 'needs_review'` and emit a structured record to `DATA_QUALITY_EXCEPTION`.
+- **`compute_match_confidence`:** Computes a bounded `[0.0, 1.0]` weighted confidence score (`+0.40` normalized `circuit_id`, `+0.20` `provider`, `+0.15` `bandwidth`, `+0.15` normalized `location`, `+0.10` `amount` tolerance), gating automated anomaly closure at `>= 0.95` (`match_auto_approve_threshold`).
+- **`evaluate_extraction_gate`:** Inspects `extraction_confidence` against `extraction_review_threshold` (`0.95`); scores below threshold set `extraction_status = 'needs_review'` and emit a structured record to `DATA_QUALITY_EXCEPTION`.
 
 ### Four-Way, Telemetry & USAC Detection Functions
 - **`detect_inventory_drift` (`INVENTORY_DRIFT`, severity `medium`):** Compares contracted `SA_ORDER_SERVICE` speed, product family, and location attributes against deployed `VENDOR_INVENTORY.SERVICE_INVENTORY` snapshots.

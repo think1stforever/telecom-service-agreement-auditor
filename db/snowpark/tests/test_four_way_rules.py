@@ -47,8 +47,8 @@ def test_rule_thresholds_defaults_match_migration_seed() -> None:
     assert cfg.price_variance_high_pct == Decimal("30.0")
     assert cfg.price_variance_critical_pct == Decimal("50.0")
     assert cfg.underbilling_severity == "low"
-    assert cfg.extraction_review_threshold == 0.75
-    assert cfg.match_auto_approve_threshold == 0.85
+    assert cfg.extraction_review_threshold == 0.95
+    assert cfg.match_auto_approve_threshold == 0.95
     assert cfg.idle_circuit_days == 30
     assert cfg.idle_circuit_max_utilization_pct == Decimal("1.0")
     assert cfg.sla_min_qoe_score == Decimal("6.0")
@@ -69,8 +69,8 @@ def test_load_rule_thresholds_parses_custom_db_rows_and_falls_back_on_bad_values
         {"CONFIG_KEY": "price_variance_high_pct", "CONFIG_VALUE": "25.0"},
         {"CONFIG_KEY": "price_variance_critical_pct", "CONFIG_VALUE": "45.0"},
         {"CONFIG_KEY": "underbilling_severity", "CONFIG_VALUE": "MEDIUM"},
-        {"CONFIG_KEY": "extraction_review_threshold", "CONFIG_VALUE": "0.82"},
-        {"CONFIG_KEY": "match_auto_approve_threshold", "CONFIG_VALUE": "0.90"},
+        {"CONFIG_KEY": "extraction_review_threshold", "CONFIG_VALUE": "0.97"},
+        {"CONFIG_KEY": "match_auto_approve_threshold", "CONFIG_VALUE": "0.98"},
         {"CONFIG_KEY": "idle_circuit_days", "CONFIG_VALUE": "45"},
         {"CONFIG_KEY": "idle_circuit_max_utilization_pct", "CONFIG_VALUE": "2.5"},
         {"CONFIG_KEY": "sla_min_qoe_score", "CONFIG_VALUE": "7.2"},
@@ -83,8 +83,8 @@ def test_load_rule_thresholds_parses_custom_db_rows_and_falls_back_on_bad_values
     assert cfg.price_variance_high_pct == Decimal("25.0")
     assert cfg.price_variance_critical_pct == Decimal("45.0")
     assert cfg.underbilling_severity == "medium"
-    assert cfg.extraction_review_threshold == 0.82
-    assert cfg.match_auto_approve_threshold == 0.90
+    assert cfg.extraction_review_threshold == 0.97
+    assert cfg.match_auto_approve_threshold == 0.98
     assert cfg.idle_circuit_days == 45
     assert cfg.idle_circuit_max_utilization_pct == Decimal("2.5")
     assert cfg.sla_min_qoe_score == Decimal("7.2")
@@ -157,27 +157,28 @@ def test_compute_match_confidence_weights_and_review_gate() -> None:
         )
         == 0.0
     )
-    # 0.40 + 0.20 + 0.15 + 0.10 = 0.85 (boundary auto-approve)
-    boundary = fw.compute_match_confidence(
+    # Full match (1.00) clears the 0.95 auto-approve gate; missing even one signal requires review
+    full = fw.compute_match_confidence(
         circuit_id_matched=True,
         provider_matched=True,
         bandwidth_matched=True,
-        location_matched=False,
+        location_matched=True,
         amount_within_tolerance=True,
     )
-    assert boundary == 0.85
-    assert fw.requires_match_review(boundary) is False
+    assert full == 1.0
+    assert fw.requires_match_review(full) is False
+    assert fw.requires_match_review(0.95) is False
 
     below = fw.compute_match_confidence(
         circuit_id_matched=True,
         provider_matched=True,
         bandwidth_matched=True,
-        location_matched=False,
+        location_matched=True,
         amount_within_tolerance=False,
     )
-    assert below == 0.75
+    assert below == 0.90
     assert fw.requires_match_review(below) is True
-    assert fw.requires_match_review(below, threshold=0.75) is False
+    assert fw.requires_match_review(below, threshold=0.90) is False
 
 
 # ---------------------------------------------------------------------------
@@ -186,15 +187,15 @@ def test_compute_match_confidence_weights_and_review_gate() -> None:
 
 
 def test_evaluate_extraction_gate_validates_and_quarantines() -> None:
-    status_pass, exc_pass = fw.evaluate_extraction_gate("SA_DOCUMENT", "DOC-1", 0.91)
+    status_pass, exc_pass = fw.evaluate_extraction_gate("SA_DOCUMENT", "DOC-1", 0.98)
     assert status_pass == "validated"
     assert exc_pass is None
 
-    status_boundary, exc_boundary = fw.evaluate_extraction_gate("SA_DOCUMENT", "DOC-2", 0.75)
+    status_boundary, exc_boundary = fw.evaluate_extraction_gate("SA_DOCUMENT", "DOC-2", 0.95)
     assert status_boundary == "validated"
     assert exc_boundary is None
 
-    status_low, exc_low = fw.evaluate_extraction_gate("SA_ORDER_SERVICE", "SVC-9", 0.62)
+    status_low, exc_low = fw.evaluate_extraction_gate("SA_ORDER_SERVICE", "SVC-9", 0.91)
     assert status_low == "needs_review"
     assert isinstance(exc_low, fw.DataQualityException)
     assert exc_low.source_table == "SA_ORDER_SERVICE"

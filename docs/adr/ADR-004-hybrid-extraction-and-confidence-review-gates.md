@@ -24,7 +24,7 @@ We adopt a **hybrid Azure + Snowflake extraction architecture with quantitative 
 
 2. **Extraction Confidence Gate (`evaluate_extraction_gate`):**
    - Implemented in `db/snowpark/procedures/four_way_rules.py` and backed by `SA_DOCUMENT.(document_hash, extraction_confidence)` and `SA_ORDER_SERVICE.extraction_confidence` (`V1.0.61`).
-   - Extractions scoring below `SA_RULE_CONFIG.extraction_review_threshold` (`0.75`) are flagged as `extraction_status = 'needs_review'` and automatically emit a `DATA_QUALITY_EXCEPTION` governance record rather than entering automated pricing truth unreviewed.
+   - Extractions scoring below `SA_RULE_CONFIG.extraction_review_threshold` (`0.95` — financial-grade gating for multi-million-dollar telecom billing) are flagged as `extraction_status = 'needs_review'` and automatically emit a `DATA_QUALITY_EXCEPTION` governance record rather than entering automated pricing truth unreviewed.
    - `SA_DOCUMENT.document_hash` enforces duplicate-PDF detection prior to re-extraction.
 
 3. **Weighted Match-Confidence Scoring (`compute_match_confidence`):**
@@ -34,7 +34,7 @@ We adopt a **hybrid Azure + Snowflake extraction architecture with quantitative 
      - `+0.15` `bandwidth` match
      - `+0.15` normalized `location` match
      - `+0.10` `amount` tolerance match
-   - Matches scoring `>= 0.85` (`SA_RULE_CONFIG.match_auto_approve_threshold`) qualify for automated anomaly resolution/closure; lower scores remain flagged for operator review.
+   - Matches scoring `>= 0.95` (`SA_RULE_CONFIG.match_auto_approve_threshold`) qualify for automated anomaly resolution/closure; any lower score (including partial-attribute matches) remains flagged for operator review.
 
 4. **Deterministic Prompt Versioning & Provenance:**
    - `sp_detect_anomalies.py` pins `_PROMPT_VERSION = "v2.0.0"` and computes `_PROMPT_HASH` (`hashlib.sha256(_LLM_PROMPT.encode("utf-8")).hexdigest()[:16]`), embedding `(prompt_version, prompt_hash, model_id)` into every `cortex_reasoning` payload via `_with_prompt_metadata`.

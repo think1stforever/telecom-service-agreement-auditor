@@ -51,10 +51,10 @@ USING (
     SELECT 'underbilling_severity', 'low', 'string',
            'Default anomaly severity assigned to negative (underbilling) price variances'
     UNION ALL
-    SELECT 'extraction_review_threshold', '0.75', 'float',
+    SELECT 'extraction_review_threshold', '0.95', 'float',
            'Minimum extraction confidence score required before routing to needs_review'
     UNION ALL
-    SELECT 'match_auto_approve_threshold', '0.85', 'float',
+    SELECT 'match_auto_approve_threshold', '0.95', 'float',
            'Minimum match confidence score required for automatic approval'
     UNION ALL
     SELECT 'idle_circuit_days', '30', 'integer',

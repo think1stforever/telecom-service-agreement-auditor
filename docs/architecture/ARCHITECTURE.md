@@ -266,8 +266,8 @@ Automated execution is driven by Snowflake Streams + Tasks ([ADR-002](../adr/ADR
 - `POST /api/sa_sub_trigger_analysis` provides synchronous on-demand replay for backfills or late-arriving Service Orders.
 
 ### Core Detection, 4-Way Rules, Confidence & Prompt Auditing
-- **Matching & Scoring (`sp_compare_invoice_to_contract.py` & `four_way_rules.py`):** Excludes taxes/fees/credits/NRCs without circuit IDs, prorates expected MRC across multi-month or partial billing windows, nets same-month reversal credits, persists deterministic charge IDs (`invoice_id` + `line_index`), and scores candidate matches via `compute_match_confidence` (`>= 0.85` auto-approve threshold in `SA_RULE_CONFIG`).
-- **Rule & Governance Layer (`sp_detect_anomalies.py` & `four_way_rules.py`):** Evaluates 12 core billing rules plus 4-way (`INVENTORY_DRIFT`, `DISCONNECTED_STILL_BILLED`), telemetry (`IDLE_CIRCUIT`, `SLA_MISMATCH`), and USAC RHC (`REIMBURSEMENT_GAP`, `DOUBLE_REIMBURSEMENT`, `CREDIT_VS_INVOICE_MISMATCH`, `ORPHAN_CREDIT`) checks under `SA_RULE_CONFIG` thresholds (`5%/15%/30%/50%` asymmetric overbilling vs. `low` underbilling). Low-confidence extractions (`< 0.75`) are quarantined via `evaluate_extraction_gate` into `DATA_QUALITY_EXCEPTION`.
+- **Matching & Scoring (`sp_compare_invoice_to_contract.py` & `four_way_rules.py`):** Excludes taxes/fees/credits/NRCs without circuit IDs, prorates expected MRC across multi-month or partial billing windows, nets same-month reversal credits, persists deterministic charge IDs (`invoice_id` + `line_index`), and scores candidate matches via `compute_match_confidence` (`>= 0.95` auto-approve threshold in `SA_RULE_CONFIG`).
+- **Rule & Governance Layer (`sp_detect_anomalies.py` & `four_way_rules.py`):** Evaluates 12 core billing rules plus 4-way (`INVENTORY_DRIFT`, `DISCONNECTED_STILL_BILLED`), telemetry (`IDLE_CIRCUIT`, `SLA_MISMATCH`), and USAC RHC (`REIMBURSEMENT_GAP`, `DOUBLE_REIMBURSEMENT`, `CREDIT_VS_INVOICE_MISMATCH`, `ORPHAN_CREDIT`) checks under `SA_RULE_CONFIG` thresholds (`5%/15%/30%/50%` asymmetric overbilling vs. `low` underbilling). Low-confidence extractions (`< 0.95`) are quarantined via `evaluate_extraction_gate` into `DATA_QUALITY_EXCEPTION`.
 - **LLM Variance Review & Provenance:** Top-10 `PRICE_VARIANCE` anomalies are reviewed by `SNOWFLAKE.CORTEX.COMPLETE` (`mistral-large2`) with pinned `_PROMPT_VERSION = "v2.0.0"`, `_PROMPT_HASH`, and `model_id` persisted onto `ANOMALIES`.
 
 ### Historical Line-Item Ledger (Opt-In)
@@ -327,7 +327,7 @@ All foundational trade-offs and governance controls are formally captured in [do
 | [ADR-001](../adr/ADR-001-domain-bounded-snowflake-schema-topology.md) | Four domain-bounded schemas in one database + `DATA_QUALITY_EXCEPTION` + additive lineage/location/confidence columns (`V1.0.61`) |
 | [ADR-002](../adr/ADR-002-snowflake-streams-tasks-and-single-engine-consolidation.md) | Standardized Snowflake Streams + Tasks, synchronous `_HISTORY` snapshotting, HTTP replay, and single Snowpark detection engine |
 | [ADR-003](../adr/ADR-003-configurable-severity-and-asymmetric-price-variance.md) | DB-driven `SA_RULE_CONFIG` thresholds (`5%/15%/30%/50%`), asymmetric overbilling vs. underbilling severity, flat `MRC`/`NRC` + `CHARGE_TYPE` |
-| [ADR-004](../adr/ADR-004-hybrid-extraction-and-confidence-review-gates.md) | Hybrid Azure DI/OpenAI + Cortex architecture, weighted match scoring (`>= 0.85`), extraction confidence gate (`< 0.75`), pinned prompt hashing |
+| [ADR-004](../adr/ADR-004-hybrid-extraction-and-confidence-review-gates.md) | Hybrid Azure DI/OpenAI + Cortex architecture, weighted match scoring (`>= 0.95`), extraction confidence gate (`< 0.95`), pinned prompt hashing |
 | [ADR-005](../adr/ADR-005-four-way-reconciliation-usac-and-telemetry-integration.md) | Completed 4-way model with `SA_TELEMETRY_OBSERVATION`, [`healthcare-network-qoe`](https://github.com/think1stforever/healthcare-network-qoe) integration, and USAC/telemetry rules |
 
 ---

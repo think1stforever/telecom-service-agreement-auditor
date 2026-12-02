@@ -38,8 +38,8 @@ class RuleThresholds:
     price_variance_high_pct: Decimal = Decimal("30.0")
     price_variance_critical_pct: Decimal = Decimal("50.0")
     underbilling_severity: str = "low"
-    extraction_review_threshold: float = 0.75
-    match_auto_approve_threshold: float = 0.85
+    extraction_review_threshold: float = 0.95
+    match_auto_approve_threshold: float = 0.95
     idle_circuit_days: int = 30
     idle_circuit_max_utilization_pct: Decimal = Decimal("1.0")
     sla_min_qoe_score: Decimal = Decimal("6.0")
@@ -248,7 +248,7 @@ def compute_match_confidence(
     return float(_quantize_4(score))
 
 
-def requires_match_review(confidence: float, threshold: float = 0.85) -> bool:
+def requires_match_review(confidence: float, threshold: float = 0.95) -> bool:
     """Return True when match confidence is below the auto-approval threshold."""
     return float(confidence) < float(threshold)
 
@@ -257,7 +257,7 @@ def evaluate_extraction_gate(
     source_table: str,
     source_record_id: str,
     confidence: float | None,
-    threshold: float = 0.75,
+    threshold: float = 0.95,
 ) -> tuple[str, DataQualityException | None]:
     """Gate an extracted record to 'validated' or 'needs_review' by confidence."""
     if confidence is not None and float(confidence) >= float(threshold):

@@ -28,8 +28,8 @@ We adopt **database-driven threshold configuration (`SA_RULE_CONFIG`), symmetric
    | Price variance `high` threshold | `30.0%` | High variance tier (`30%`–`<50%`) |
    | Price variance `critical` threshold | `50.0%` | Critical variance tier (`>= 50%`) |
    | `underbilling_severity` | `'low'` | Fixed severity ceiling for underbilling deltas |
-   | `extraction_review_threshold` | `0.75` | Minimum extraction confidence before `needs_review` gate |
-   | `match_auto_approve_threshold` | `0.85` | Minimum weighted match confidence for auto-approval |
+   | `extraction_review_threshold` | `0.95` | Minimum Document Intelligence / LLM extraction confidence before `needs_review` gate |
+   | `match_auto_approve_threshold` | `0.95` | Minimum weighted match confidence for automated billing reconciliation |
    | `idle_circuit_days` | `30` | Observation window for idle-circuit evaluation |
    | `idle_circuit_max_utilization_pct` | `1.0%` | Utilization ceiling for `IDLE_CIRCUIT` anomaly |
    | `sla_min_qoe_score` | `6.0` | Minimum acceptable QoE score (`0–10`) before `SLA_MISMATCH` |

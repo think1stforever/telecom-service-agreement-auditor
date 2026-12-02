@@ -1,136 +1,74 @@
-# Enterprise Data Warehouse — Snowflake Role Management Standards
+# Snowflake Role Management Standard
 
-> **Source:** Enterprise Data Warehouse standards repository, captured here on 2026-06-10 for in-repo reference and pattern alignment.
-> **Owner:** IDE / Data Platform team
-> **Last Updated (upstream):** June 10, 2026
-> **Status:** Active
-
-This document is the canonical reference for how Snowflake roles are organized in `TELECOM_AUDIT_DB_*`. Any new role-management work in this repo must follow this hierarchy. Drift from these standards is not acceptable as a steady-state design.
+This standard defines the Role-Based Access Control (RBAC) architecture for `TELECOM_AUDIT_DB_{DEV,STAGE,PROD}`. Every migration, DDL script, and service principal assignment in this repository must follow this hierarchy.
 
 ---
 
-## Summary
+## 1. Summary
 
-- Access must flow through the standard hierarchy: **User (optional: -> AD Security Group) -> Functional Role (FR) -> Database Role (DBR) -> Object Privileges**.
-- **Functional Roles** are the identity layer. They represent a team, job function, or access persona and are assigned to users through AD group onboarding.
-- **Database Roles** are the permission layer. They hold the actual grants inside a database and are the only place object privileges should be managed.
-- Do **not** grant data access directly to individual users or directly to functional roles.
+- Access flows strictly through four layers: **User / Service Principal -> Identity Group -> Functional Role (FR) -> Database Role (DBR) -> Object Privileges**.
+- **Functional Roles (FRs)** are account-level identity roles representing a team, environment pipeline, or access persona.
+- **Database Roles (DBRs)** are database-scoped permission containers that hold all object privileges (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `USAGE`, `OWNERSHIP`).
+- Object privileges are **never** granted directly to individual users or directly to Functional Roles.
 
 ---
 
-## Role Hierarchy
-
-This standard separates identity management from privilege management.
-
-### Standard Flow
+## 2. Standard Role Hierarchy
 
 ```text
-User
-  -> AD Security Group
+User / Service Principal
+  -> Identity Group
     -> Functional Role (FR)
       -> Database Role (DBR)
-        -> Database / Schema / Object Privileges
+        -> Database / Schema / Table / Procedure Privileges
 ```
 
 ---
 
-## Management Standards
+## 3. Core Management Rules
 
-### 1. Use Functional Roles for identity only
+### 3.1 Functional Roles for Identity Only
+- Map FRs cleanly to operational personas (`TELECOM_AUDIT_{ENV}_ADMIN_ROLE`, `TELECOM_AUDIT_{ENV}_ETL_ROLE`, `RO_/W_/ADMIN_TELECOM_AUDIT_DB_{ENV}`).
+- Keep FRs thin; never attach raw table or view privileges directly to an FR.
 
-Functional Roles are account-level roles used to represent who a user is in the platform.
-
-- FRs should map cleanly to a team or access pattern.
-- FR membership should come from AD group onboarding through IAM / SailPoint.
-- FRs should stay thin and should not accumulate direct object grants.
-
-### 2. Use Database Roles for permissions
-
-Database Roles are database-scoped and must contain the actual Snowflake privileges.
-
-- Grant object privileges to DBRs.
-- Grant DBRs to FRs.
-- Keep DBRs aligned to a clear permission boundary such as `RO`, `W`, `REPORTING_RO`, or pipeline-specific access.
-
-### 3. Never grant directly to users
-
-Direct grants to users break auditability and create drift.
-
-- No direct object grants to individual users.
-- No direct long-term grants to service accounts outside the approved role model.
-- Any exception should be temporary, documented, and removed after remediation.
-
-### 4. Prefer least privilege and composable roles
-
-Access should be assembled from small, understandable DBRs rather than broad custom grants.
-
-- Separate read, write, reporting, and operational access where practical.
-- Avoid overlapping DBRs when one standard DBR already covers the need.
-- Review existing DBRs before creating new ones.
-
-### 5. Keep naming and scope consistent
-
-- Follow the established Snowflake naming conventions for FRs and DBRs.
-- Keep DBRs environment-appropriate and database-specific.
-- When possible, use one DBR pattern consistently across `DEV`, `STAGE`, and `PROD`.
-
----
-
-## Approved Administration Pattern
-
-When onboarding or changing access, use this order:
-
-1. Create or identify the correct Functional Role.
-2. Create or identify the required Database Role.
-3. Apply object privileges to the DBR.
-4. Grant the DBR to the FR.
-5. Validate effective access through role-grant review.
-
-**Preferred SQL pattern (DBR → FR roll-up):**
+### 3.2 Database Roles for Permissions
+- Grant schema, table, view, stage, pipe, and procedure privileges exclusively to DBRs (`TELECOM_AUDIT_DBR_RO`, `TELECOM_AUDIT_DBR_W`, `TELECOM_AUDIT_DBR_ADMIN`, `TELECOM_AUDIT_DBR_SCHEMA_CREATE`).
+- Roll DBRs into environment-appropriate FRs:
 
 ```sql
 GRANT DATABASE ROLE <database>.<DBR_name> TO ROLE <FR_name>;
 ```
 
-**Composable DBR roll-up (smaller DBR contained by a larger DBR):**
+- Compose smaller DBRs into parent DBRs cleanly:
 
 ```sql
 GRANT DATABASE ROLE <database>.<DBR_smaller> TO DATABASE ROLE <database>.<DBR_larger>;
 ```
 
----
+### 3.3 Least Privilege & Explicit Migration Grants
+- Separate read (`DBR_RO`), write (`DBR_W`), and DDL ownership (`DBR_ADMIN`) boundaries. For example, on `USAC_RHC_SCHEMA`, `DBR_W` holds DML-only (`INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`) while analytical reads flow through `DBR_RO` (`V1.0.6`).
+- Because `ON FUTURE TABLES` grants require account-level `MANAGE GRANTS`, every schemachange migration (`db/migrations/`) that creates a new table or view must include explicit DBR/ETL `GRANT` statements alongside the `CREATE` statement (see `V1.0.61__adr_governance_confidence_and_four_way_rules.sql` and `R__canonical_circuit_views.sql`).
 
-## Anti-Patterns
-
-The following patterns are not acceptable as a steady-state design:
-
-- Granting `SELECT`, `USAGE`, or DML privileges directly to a user.
-- Granting object privileges directly to an FR instead of a DBR.
-- Creating one-off custom roles when an existing FR + DBR combination already fits.
-- Letting access drift across environments with inconsistent role naming or grant models.
+### 3.4 Environment Consistency
+- Maintain identical DBR names and privilege boundaries across `DEV`, `STAGE`, and `PROD` under `TELECOM_AUDIT_DB_{ENV}`.
 
 ---
 
-## How this repo applies the standard
+## 4. Anti-Patterns to Reject in Code Review
 
-| Layer | Where it lives in this repo |
-|-------|------------------------------|
-| Database creation + base DBRs (`DBR_RO`, `DBR_W`, `DBR_ADMIN`) per env | The `SECURITYADMIN` role-provisioning script |
-| FR ↔ DBR roll-ups (`RO_/W_/ADMIN_TELECOM_AUDIT_DB_<env>` ← DBRs) | Same plan, Step 1 |
-| Future grants on schema-scoped objects | Same plan, Step 2 |
-| Repo-internal `TELECOM_AUDIT_DB_DEV` / `SERVICE_AGREEMENTS` grants | [`db/schema/005_roles_and_grants.sql`](../../db/schema/005_roles_and_grants.sql) |
-| Per-purpose composable DBRs (e.g. `DBR_SCHEMA_CREATE`) | [`db/admin/role_management/`](../../db/admin/role_management/) |
-
-When proposing a new role-related change, walk this table top-to-bottom and pick the lowest layer that already covers the need before adding a new file.
+- Granting `SELECT`, `USAGE`, or DML directly to individual users.
+- Granting table or view privileges directly to Functional Roles outside DBR roll-ups (except account/task operational bindings documented in migrations such as `GRANT OPERATE ON TASK ... TO ROLE {{ etl_role }}`).
+- Creating one-off custom roles when `DBR_RO` / `DBR_W` / `DBR_ADMIN` already covers the boundary.
+- Omitting explicit `GRANT` statements on newly introduced tables or views in `db/migrations/`.
 
 ---
 
-## Related Documentation
+## 5. Repository Implementation Map
 
-These companion templates reflect the Enterprise Data Warehouse naming conventions; replace with local paths if additional governance docs are added later.
-
-| Document | Description |
-| -------- | ----------- |
-| Enterprise Data Warehouse — Snowflake Standards (`snowflake_conventions.md`) | Core database, schema, and object naming standards |
-| AD Group Onboarding (`process/snowflake_ad_group_onboarding.md`) | Process for mapping AD groups to Snowflake functional roles |
-| Enterprise Snowflake Naming Standards (`snowflake_naming_standards.md`) | Example FR/DBR naming and hierarchy patterns |
+| Layer | Repository Artifact |
+|---|---|
+| Core `SERVICE_AGREEMENTS` DBR/role grants | [db/schema/005_roles_and_grants.sql](../../db/schema/005_roles_and_grants.sql) |
+| Sibling schema grants (`VENDOR_INVENTORY`, `INVOICE_EXTRACT_SCHEMA`, `USAC_RHC_SCHEMA`) | [db/migrations/V1.0.6__sibling_schema_grants.sql](../../db/migrations/V1.0.6__sibling_schema_grants.sql) |
+| Task `OPERATE` & governance table grants | `V1.0.2`, `V1.0.12`, [V1.0.61](../../db/migrations/V1.0.61__adr_governance_confidence_and_four_way_rules.sql) |
+| Composable schema-create DBR | [db/admin/role_management/dev_schema_create_role.sql](../../db/admin/role_management/dev_schema_create_role.sql) |
+| Environment FR/DBR hierarchy & verification queries | [Snowflake Role Hierarchy Reference](../guides/snowflake-role-hierarchy.md) |

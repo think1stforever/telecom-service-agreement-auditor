@@ -424,7 +424,7 @@ def test_non_price_variance_rule_leaves_circuit_id_null_by_design() -> None:
 
     Only the price-variance family (PRICE_VARIANCE, PRICE_VARIANCE_SOF, and the
     LLM-reviewed PRICE_VARIANCE) populate `circuit_id` in this migration --
-    they are the anomaly types the Telecom Audit Portal invoice-detail UI matches on today.
+    they are the anomaly types the service agreement auditor invoice-detail UI matches on today.
     Every other rule intentionally leaves `circuit_id` NULL; threading it
     through those constructors is deferred until a consumer needs it.
 
@@ -1931,12 +1931,12 @@ def test_insert_anomaly_uses_safe_cast_guardrails() -> None:
     )
 
 
-def test_v1_0_59_migration_matches_standalone_procedure_body() -> None:
+def test_v1_0_61_migration_matches_standalone_procedure_body() -> None:
     source_path = Path(__file__).resolve().parents[1] / "procedures" / "sp_detect_anomalies.py"
     migration_path = (
         Path(__file__).resolve().parents[2]
         / "migrations"
-        / "V1.0.59__price_variance_sof_tie_break_invoice_month.sql"
+        / "V1.0.61__adr_governance_confidence_and_four_way_rules.sql"
     )
 
     source = source_path.read_text(encoding="utf-8").rstrip()

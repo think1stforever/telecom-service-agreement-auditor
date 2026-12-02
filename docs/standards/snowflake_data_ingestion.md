@@ -1,148 +1,106 @@
-# Snowflake Data Ingestion — Meridian Health Telecom Ops Telecom Vendor Data
+# Snowflake Telecom Data Ingestion Standard
 
-This document describes the Snowflake ingestion architecture for telecom vendor circuit inventory and service order form (SOF) data within the Meridian Health Telecom Ops platform.
+This standard defines Snowflake stage, encryption, file-format, and bulk-loading requirements for healthcare telecom vendor circuit inventory, Service Order Form (SOF), invoice extract, and USAC Rural Health Care (RHC) datasets inside `TELECOM_AUDIT_DB_{DEV,STAGE,PROD}`.
 
-## Database and Schema Overview
+---
+
+## 1. Database and Schema Overview
 
 | Database | Schema | Purpose |
-|----------|--------|---------|
-| TELECOM_AUDIT_DB_DEV | VENDOR_INVENTORY | Vendor circuit inventory tables and CSV loading stage |
-| TELECOM_AUDIT_DB_DEV | SERVICE_ORDER_FORMS | Service order form (SOF) order and circuit tables with SOF stage |
-| TELECOM_AUDIT_DB_DEV | DEV | Reserved for development work (currently empty) |
+|---|---|---|
+| `TELECOM_AUDIT_DB_{ENV}` | `SERVICE_AGREEMENTS` | Canonical contracts, SOFs, invoices, charges, telemetry observations, rule config, governance exceptions, and anomalies |
+| `TELECOM_AUDIT_DB_{ENV}` | `VENDOR_INVENTORY` | Carrier circuit inventory snapshots (`SERVICE_INVENTORY`) and SOF cross-references (`SOF_CIRCUIT_INVENTORY_XREF`) |
+| `TELECOM_AUDIT_DB_{ENV}` | `USAC_RHC_SCHEMA` | USAC RHC funding requests (`USAC_FRN`), provider sites (`USAC_HCP`), and credits (`USAC_CREDIT`) |
+| `TELECOM_AUDIT_DB_{ENV}` | `INVOICE_EXTRACT_SCHEMA` | LLM-extracted invoice headers (`LLM_INVOICE_EXTRACT`) and line items (`LLM_INVOICE_LINE`) |
 
-## Role Model and Connection
+---
 
-The database uses a hierarchical role chain:
+## 2. Role Context and Connection
 
-```
-TELECOM_AUDIT_DBR_ADMIN → TELECOM_AUDIT_DBR_W → TELECOM_AUDIT_DBR_RO → TELECOM_AUDIT_DEV_ENG_ROLE
-```
-
-**Critical:** Snowsight sessions default to the PUBLIC role, which has no grants on this database. Always set the active role before any DDL or DML operations:
+Sessions in Snowsight default to `PUBLIC`, which holds no privileges on `TELECOM_AUDIT_DB_{ENV}`. Always activate the target functional role before executing DDL or DML statements:
 
 ```sql
-USE ROLE TELECOM_AUDIT_DEV_ENG_ROLE;
+USE ROLE TELECOM_AUDIT_DEV_ADMIN_ROLE; -- or TELECOM_AUDIT_DEV_ETL_ROLE for DML/ingestion
+USE DATABASE TELECOM_AUDIT_DB_DEV;
 ```
 
-Connection: <orgname>-<account> Snowflake account.
+See [Snowflake Role Hierarchy](../guides/snowflake-role-hierarchy.md) and [Snowflake Role Management Standard](./snowflake_role_management_standards.md) for environment role bindings.
 
-## Stage and Encryption Standards
+---
 
-> **⚠️ ENCRYPTION REQUIREMENT**
->
-> ALL internal stages in this database MUST use server-side encryption:
->
+## 3. Stage and Encryption Standards
+
+> [!CAUTION]
+> **Mandatory Server-Side Encryption (`SNOWFLAKE_SSE`):**  
+> Every Snowflake internal stage MUST declare server-side encryption:
 > ```sql
 > ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE')
 > ```
->
-> **NEVER** use `SNOWFLAKE_FULL` (client-side encryption) for any stage.
+> Client-side encryption (`SNOWFLAKE_FULL`) is prohibited across all stages.
 
 ### Verifying Stage Encryption
+Run `SHOW STAGES IN SCHEMA <schema_name>` and inspect `encryption_type` and `has_encryption_key`:
 
-Run `SHOW STAGES IN SCHEMA <schema_name>` and check the `encryption_type` column:
+| `encryption_type` | `has_encryption_key` | Compliance |
+|---|---|---|
+| `INTERNAL NO CSE` | `N` | ✅ Compliant — server-side encryption (`SNOWFLAKE_SSE`) |
+| `INTERNAL` | `Y` | ❌ Non-compliant — client-side encryption (`SNOWFLAKE_FULL`) |
 
-| encryption_type | has_encryption_key | Meaning |
-|-----------------|-------------------|---------|
-| INTERNAL NO CSE | N | ✅ Correct — server-side encryption (SSE) |
-| INTERNAL | Y | ❌ Wrong — client-side encryption (FULL) |
+### Provisioned Internal Stages (`db/schema/002_stages.sql`)
 
-"INTERNAL NO CSE" means "internal stage, no client-side encryption" — this is the correct and expected state for SSE stages.
+| Schema | Stage Name | Purpose | Encryption |
+|---|---|---|---|
+| `SERVICE_AGREEMENTS` | `SA_CONTRACT_STAGE` | Master Service Agreement JSON sidecars | `SNOWFLAKE_SSE` |
+| `SERVICE_AGREEMENTS` | `SA_SERVICE_ORDER_STAGE` | Service Order Form JSON sidecars | `SNOWFLAKE_SSE` |
+| `SERVICE_AGREEMENTS` | `SA_DOCUMENT_STAGE` | Document metadata JSON sidecars | `SNOWFLAKE_SSE` |
 
-### Current Stages
+### Shared CSV Format Guidelines
+- `TYPE = CSV`
+- `FIELD_OPTIONALLY_ENCLOSED_BY = '"'`
+- `SKIP_HEADER = 1`
+- `TRIM_SPACE = TRUE`
+- `NULL_IF = ('', 'NULL')`
 
-| Schema | Stage Name | File Format | Encryption |
-|--------|-----------|-------------|------------|
-| VENDOR_INVENTORY | VENDOR_CSV_STAGE | CSV_FORMAT | SNOWFLAKE_SSE |
-| SERVICE_ORDER_FORMS | SOF_CSV_STAGE | CSV_FORMAT | SNOWFLAKE_SSE |
+---
 
-### File Format
+## 4. Standard Loading Patterns
 
-The shared CSV file format (`VENDOR_INVENTORY.CSV_FORMAT`):
+### Pattern 1: Automated Azure Event Hub -> Snowflake `MERGE` (Production Default)
+- **Carrier Inventory:** `sa_sub_ingest_inventory` -> `eh-sa-inventory` -> `sa_sub_bridge_inventory` -> idempotent `MERGE INTO VENDOR_INVENTORY.SERVICE_INVENTORY` keyed on `(CIRCUIT_ID, SNAPSHOT_DATE)`.
+- **USAC RHC Credits:** `sa_sub_ingest_usac` -> `eh-sa-usac` -> `sa_sub_bridge_usac` -> FK-ordered `MERGE` into `USAC_FRN`, `USAC_HCP`, and `USAC_CREDIT` keyed on SHA-256 `source_row_hash`.
+- **SOF PDFs:** `sa_sub_ingest_contract` -> `sof_analysis` -> `bridge_sof` -> `MERGE INTO SA_SERVICE_ORDER` + `SA_ORDER_SERVICE` + deduplicated `SA_LOCATION`.
 
-- TYPE = CSV
-- FIELD_OPTIONALLY_ENCLOSED_BY = '"'
-- SKIP_HEADER = 1
-- TRIM_SPACE = TRUE
-- NULL_IF = ('', 'NULL')
-
-## Loading Patterns
-
-### Pattern 1: CSV via PUT + COPY INTO
-
-For structured inventory exports from vendor portals:
+### Pattern 2: Stage `PUT` + `COPY INTO` (Manual Backfill / Bulk CSV)
 
 ```sql
-USE ROLE TELECOM_AUDIT_DEV_ENG_ROLE;
+USE ROLE TELECOM_AUDIT_DEV_ETL_ROLE;
 
-PUT file://C:/path/to/inventory.csv @VENDOR_INVENTORY.VENDOR_CSV_STAGE
+PUT file://path/to/inventory.csv @VENDOR_INVENTORY.VENDOR_CSV_STAGE
     AUTO_COMPRESS = TRUE
     OVERWRITE = TRUE;
 
-COPY INTO VENDOR_INVENTORY.<TABLE_NAME>
-FROM @VENDOR_INVENTORY.VENDOR_CSV_STAGE/<filename>.csv.gz
+COPY INTO VENDOR_INVENTORY.SERVICE_INVENTORY
+FROM @VENDOR_INVENTORY.VENDOR_CSV_STAGE/inventory.csv.gz
 FILE_FORMAT = (FORMAT_NAME = 'VENDOR_INVENTORY.CSV_FORMAT')
 ON_ERROR = 'ABORT_STATEMENT';
 ```
 
-**Re-loading tip:** Snowflake tracks loaded files. To reload the same file, add `FORCE = TRUE` to the COPY INTO statement.
+To reload a previously staged filename, specify `FORCE = TRUE` on `COPY INTO`.
 
-### Pattern 2: PDF Extraction via Python → SQL
+---
 
-For service order forms (SOFs) delivered as PDFs:
+## 5. New Carrier Onboarding Checklist
 
-1. Extract data using Python with pdfplumber
-2. Generate INSERT statements for SOF_ORDER and SOF_CIRCUIT tables
-3. Execute via Snowflake CLI (`snow sql -f <file.sql>`) or direct SQL client
+1. **Confirm Canonical Schema Alignment:** Map carrier CSV/PDF columns into existing canonical tables (`VENDOR_INVENTORY.SERVICE_INVENTORY`, `SA_SERVICE_ORDER`, `SA_ORDER_SERVICE`) rather than creating vendor-specific tables.
+2. **Verify Stage Encryption:** Confirm any newly created stage specifies `ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE')` via `SHOW STAGES`.
+3. **Preserve Generous Identifier Widths:** Size carrier account numbers and service IDs at `VARCHAR(200)+` and addresses at `VARCHAR(500)+` to prevent string truncation during bulk loads.
+4. **Apply Explicit Database Role Grants:** Add `TELECOM_AUDIT_DBR_RO`, `DBR_W`, and `DBR_ADMIN` grants inline in the schemachange migration (`db/migrations/`).
+5. **Validate Normalization Keys:** Confirm `NORMALIZE_CIRCUIT_ID()` and `NORMALIZE_STREET_ADDR()` resolve the carrier's circuit and ship-to formats cleanly in `V_CIRCUIT_MASTER`.
 
-Tool reference: `snow sql -f <file.sql> --connection <connection-name>`
+---
 
-## Adding a New Vendor
+## 6. Troubleshooting
 
-Checklist for onboarding a new telecom vendor:
-
-1. **Create inventory table** in VENDOR_INVENTORY schema
-   - Include standard columns: VENDOR, RECORD_SOURCE, LOADED_AT
-   - Define appropriate primary key (typically SERVICE_ID or CIRCUIT_ID)
-
-2. **Create SOF tables** if vendor provides SOFs
-   - SOF_ORDER: one row per service order
-   - SOF_CIRCUIT: one row per circuit line item, FK to SO_NUMBER
-
-3. **Verify stage exists** or create one if needed
-   - Use existing VENDOR_CSV_STAGE for inventory CSVs
-   - Use existing SOF_CSV_STAGE for SOF-related loads
-   - If creating a new stage: **ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE')** — mandatory
-
-4. **Size VARCHAR columns generously**
-   - Account numbers, BTNs, and address fields can be longer than expected
-   - Start with VARCHAR(200) for account identifiers, VARCHAR(500) for addresses
-
-5. **Document in setup log**
-   - Record table DDL, data load counts, and any issues resolved
-
-## Troubleshooting
-
-### Data Preview Shows Empty in Snowsight
-
-**Symptom:** Tables appear empty in the Snowsight data preview even after successful COPY INTO.
-
-**Cause:** Session role defaults to PUBLIC, which has no SELECT grants.
-
-**Fix:** Click your user icon in Snowsight → Switch Role → TELECOM_AUDIT_DEV_ENG_ROLE, then refresh.
-
-### COPY INTO Says "Copy executed with 0 files processed"
-
-**Symptom:** COPY INTO completes but reports zero files, even though the file exists in the stage.
-
-**Cause:** Snowflake's load history tracks files by name. If the file was previously loaded, it skips it.
-
-**Fix:** Add `FORCE = TRUE` to reload, or use a unique filename per load.
-
-### Column Truncation Errors
-
-**Symptom:** COPY INTO fails with string truncation errors.
-
-**Cause:** VARCHAR column too small for actual data values.
-
-**Fix:** ALTER TABLE to increase column size, then reload with FORCE = TRUE.
+- **Empty Data Previews in Snowsight:** Switch the active worksheet role from `PUBLIC` to `TELECOM_AUDIT_{ENV}_ADMIN_ROLE` or an authorized read role.
+- **`COPY INTO` Reports 0 Files Processed:** Snowflake tracks loaded filenames in stage metadata; pass `FORCE = TRUE` or upload with a unique timestamped filename.
+- **String Truncation Errors:** Widen the target `VARCHAR` column via a forward-only schemachange migration (`db/migrations/`) rather than mutating tables manually.

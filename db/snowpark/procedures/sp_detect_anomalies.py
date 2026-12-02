@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -46,6 +47,8 @@ Vendor inventory excerpt:
 Invoice charge:
 {invoice_excerpt}
 """
+_PROMPT_VERSION = "v2.0.0"
+_PROMPT_HASH = hashlib.sha256(_LLM_PROMPT.encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -1324,6 +1327,15 @@ def _fetch_inventory_excerpt(session: Session, circuit_id: str | None, target_sn
     )
 
 
+def _with_prompt_metadata(payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **payload,
+        "prompt_version": _PROMPT_VERSION,
+        "prompt_hash": _PROMPT_HASH,
+        "model_id": _CORTEX_MODEL,
+    }
+
+
 def _call_cortex_for_variance(
     session: Session,
     *,
@@ -1338,7 +1350,11 @@ def _call_cortex_for_variance(
         params=[_CORTEX_MODEL, prompt],
     ).collect()
     if not rows:
-        return {"legitimate": False, "reasoning": "no cortex response", "severity": _SEVERITY_MEDIUM}
+        return _with_prompt_metadata({
+            "legitimate": False,
+            "reasoning": "no cortex response",
+            "severity": _SEVERITY_MEDIUM,
+        })
     raw = str(_row_get(rows[0], "RESPONSE")).strip()
     if raw.startswith("```"):
         raw = raw[3:]
@@ -1348,18 +1364,18 @@ def _call_cortex_for_variance(
     try:
         parsed = json.loads(raw.strip())
     except json.JSONDecodeError:
-        return {
+        return _with_prompt_metadata({
             "legitimate": False,
             "reasoning": f"unparseable cortex response: {raw[:200]}",
             "severity": _SEVERITY_MEDIUM,
-        }
+        })
     if not isinstance(parsed, dict):
-        return {
+        return _with_prompt_metadata({
             "legitimate": False,
             "reasoning": f"cortex returned non-dict JSON: {str(parsed)[:200]}",
             "severity": _SEVERITY_MEDIUM,
-        }
-    return parsed
+        })
+    return _with_prompt_metadata(parsed)
 
 
 def _llm_review_price_variances(

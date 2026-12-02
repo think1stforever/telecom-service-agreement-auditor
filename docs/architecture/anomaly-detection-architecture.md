@@ -1,32 +1,22 @@
-# Anomaly Detection Architecture — Telecom Audit Portal
+# Anomaly Detection Architecture
 
-**Audience:** Telecom Audit Portal dev team
-**Status:** Living design doc
-**Last updated:** 2026-06-30
-
-> This document explains how anomaly detection works in the Service Agreements (SA)
-> platform and how it relates to everything else in Telecom Audit Portal: the SA invoice
-> microservice, USAC Rural Health Care reimbursements, the LLM invoice-extraction
-> pipeline, ServiceNow/CMDB, and Network Telemetry metrics. It is the architecture
-> reference for the dev-team design review. Every diagram is Mermaid and renders in
-> GitHub.
+> **Scope:** Full-stack anomaly detection design across Azure Functions, Snowflake Snowpark, Cortex AI, USAC Rural Health Care (RHC) subsidies, and observed clinical network telemetry.  
+> **Companion Telemetry Platform:** [`healthcare-network-qoe`](https://github.com/think1stforever/healthcare-network-qoe)  
+> **Related Docs:** [Anomaly Rule Inventory](./anomaly-rule-inventory.md) · [Architecture Overview](./ARCHITECTURE.md) · [Architecture Decision Records](../adr/README.md)
 
 ---
 
-## 1. The core idea in one sentence
+## 1. The Four-Way Reconciliation Principle
 
-Anomaly detection compares **four views of the same network service** — what we
-**bought** (contract / service order), what's **deployed** (carrier inventory),
-what we're **charged** (invoice), and what's **observed** (telemetry) — and flags
-every place those views disagree.
+Anomaly detection reconciles **four independent views of every healthcare WAN/MAN circuit** — what was **bought** (Service Order Form), what is **deployed** (carrier inventory), what is **charged** (carrier invoice), and what is **observed** (live clinical network telemetry) — plus federal **USAC RHC reimbursement** accuracy, flagging every divergence in `SERVICE_AGREEMENTS.ANOMALIES`.
 
 ```mermaid
 flowchart LR
-    subgraph FOUR["Four states of one circuit"]
-        E["EXPECTED<br/>Service Order Form<br/><i>what we bought</i>"]
-        D["DEPLOYED<br/>Carrier Inventory<br/><i>what's installed</i>"]
-        C["CHARGED<br/>Carrier Invoice<br/><i>what we're billed</i>"]
-        O["OBSERVED<br/>Network Telemetry<br/><i>is it actually used</i>"]
+    subgraph FOUR["Four states of one healthcare telecom circuit"]
+        E["EXPECTED<br/>Service Order Form<br/><i>contracted rate, speed & SLA</i>"]
+        D["DEPLOYED<br/>Carrier Inventory<br/><i>provisioned circuit & status</i>"]
+        C["CHARGED<br/>Carrier Invoice<br/><i>billed MRC, NRC & line items</i>"]
+        O["OBSERVED<br/>healthcare-network-qoe<br/><i>utilization, availability & QoE</i>"]
     end
 
     E -. "divergence" .-> ANOM
@@ -34,117 +24,97 @@ flowchart LR
     C -. "divergence" .-> ANOM
     O -. "divergence" .-> ANOM
 
-    ANOM["ANOMALY<br/>(expected vs deployed vs charged vs observed)"]
+    ANOM["ANOMALY<br/>(four-way + USAC RHC reconciliation)"]
 
     classDef have fill:#0b6e4f,stroke:#073b29,color:#fff
-    classDef future fill:#6b7280,stroke:#374151,color:#fff
     classDef anom fill:#b45309,stroke:#7c3f08,color:#fff
-    class E,C have
-    class D,O future
+    class E,D,C,O have
     class ANOM anom
 ```
 
-**Legend (used throughout this doc):**
-
-```mermaid
-flowchart LR
-    A["Implemented today (v1)"]:::have
-    B["Schema ready, feed pending (v2)"]:::future
-    C["Anomaly output"]:::anom
-    classDef have fill:#0b6e4f,stroke:#073b29,color:#fff
-    classDef future fill:#6b7280,stroke:#374151,color:#fff
-    classDef anom fill:#b45309,stroke:#7c3f08,color:#fff
-```
-
-Today the **EXPECTED**, **CHARGED**, and **DEPLOYED** (carrier inventory) views are
-live. **OBSERVED** (telemetry) is schema-ready but waiting on upstream feeds — see
-[§10 Roadmap](#10-what-is-live-vs-pending).
+All four pillars are wired in schema and Snowpark rule code (`V1.0.61__adr_governance_confidence_and_four_way_rules.sql`, `sp_detect_anomalies.py`, and `four_way_rules.py`), backed by configurable thresholds in `SA_RULE_CONFIG` and structured governance logging in `DATA_QUALITY_EXCEPTION`.
 
 ---
 
-## 2. Where SA sits in the Telecom Audit Portal ecosystem
+## 2. Ecosystem & Upstream Integrations
 
 ```mermaid
 flowchart TB
-    subgraph SOURCES["Upstream sources of truth"]
-        SOF["Carrier Service Order Forms<br/>(PDF / structured)"]
-        INVMS["SA Invoice Microservice<br/>(Event Hub)"]
-        LLMX["LLM Invoice Extraction<br/>(Telecom Ops PoC)"]
-        USACS["USAC RHC Credit Reports<br/>(CSV)"]
-        INV["Carrier Inventory Dumps<br/>(CSV → eh-sa-inventory)"]
-        TELE["Network Telemetry"]
-        CMDB["ServiceNow / CMDB"]
+    subgraph SOURCES["Upstream Sources of Truth"]
+        SOF["Carrier Service Order Forms<br/>(PDF / structured JSON)"]
+        INVMS["Normalized Invoice Feed<br/>(Blob / Event Hub)"]
+        LLMX["LLM Invoice Extractor<br/>(INVOICE_EXTRACT_SCHEMA)"]
+        USACS["USAC RHC Credit Reports<br/>(CSV / XLSX -> eh-sa-usac)"]
+        INV["Carrier Inventory Dumps<br/>(CSV / XLSX -> eh-sa-inventory)"]
+        TELE["healthcare-network-qoe<br/>QOE_LIVE_FEAT_SDWAN_LINK_5M<br/>QOE_DASHBOARD_LIVE_SCORE"]
     end
 
-    subgraph SA["Service Agreements platform (this repo)"]
-        FUNC["Azure Function App<br/>(thin orchestrator)"]
-        SNOW["Snowflake<br/>TELECOM_AUDIT_DB"]
-        COSMOS["Azure Cosmos DB<br/>inventory container<br/>(circuit-level snapshots)"]
+    subgraph SA["Service Agreements Platform"]
+        FUNC["Azure Function App<br/>(stateless orchestrator & bridges)"]
+        SNOW["Snowflake TELECOM_AUDIT_DB<br/>(4 domain schemas + Snowpark + Streams/Tasks)"]
+        COSMOS["Azure Cosmos DB<br/>(inventory, service-orders, usac-credits)"]
         FUNC <--> SNOW
         FUNC <--> COSMOS
     end
 
-    subgraph DOWN["Downstream consumers"]
-        DISPUTE["Dispute / Remediation<br/>workflow"]
-        BI["Cortex Analyst / BI<br/>(Telecom Audit Portal UI)"]
-        FIN["Finance / Vendor Mgmt"]
+    subgraph DOWN["Downstream Consumers"]
+        DISPUTE["Dispute & Remediation<br/>Workflow (sa-anomalies EH)"]
+        BI["Cortex Analyst &<br/>Streamlit Anomaly Explorer"]
+        FIN["Healthcare Finance &<br/>Vendor Management"]
     end
 
     SOF --> FUNC
     INVMS --> FUNC
     LLMX --> SNOW
-    USACS --> SNOW
+    USACS --> FUNC
     INV --> FUNC
-    TELE -. v2 .-> SNOW
-    CMDB -. v2 .-> SNOW
+    TELE --> SNOW
 
     SNOW -->|sa-anomalies Event Hub| DISPUTE
     SNOW --> BI
     SNOW --> FIN
 
     classDef have fill:#0b6e4f,stroke:#073b29,color:#fff
-    classDef future fill:#6b7280,stroke:#374151,color:#fff
-    class SOF,INVMS,LLMX,USACS,INV,FUNC,SNOW,COSMOS,DISPUTE,BI,FIN have
-    class TELE,CMDB future
+    class SOF,INVMS,LLMX,USACS,INV,TELE,FUNC,SNOW,COSMOS,DISPUTE,BI,FIN have
 ```
-
-**Key point for the dev team:** SA is **Snowflake-native** for the heavy lifting.
-The Azure Function App is a thin orchestrator — it mints upload SAS tokens, bridges
-Event Hub events, and triggers Snowpark procedures. **All comparison and anomaly
-logic runs inside Snowflake** as Snowpark stored procedures.
 
 ---
 
-## 3. The data model — three schemas, one database
+## 3. Four Domain-Bounded Schemas, One Database
 
-All three schemas live under `TELECOM_AUDIT_DB` (per env: `_DEV`, `_STAGE`,
-`_PROD`). They're separate schemas, not separate databases, so
-anomaly procedures can join across them.
+Per [ADR-001](../adr/ADR-001-domain-bounded-snowflake-schema-topology.md), all data planes reside in four domain-bounded schemas inside `TELECOM_AUDIT_DB_{DEV,STAGE,PROD}` so Snowpark procedures join across contracts, inventory, billing, USAC credits, and telemetry without cross-database ETL hops:
 
 ```mermaid
 flowchart TB
-    subgraph CORE["SERVICE_AGREEMENTS — the canonical model"]
+    subgraph CORE["SERVICE_AGREEMENTS — Canonical Model & Governance"]
         direction TB
         CONTRACTS["CONTRACTS<br/><i>MSA terms</i>"]
-        DOC["SA_DOCUMENT<br/><i>ingested PDFs</i>"]
+        DOC["SA_DOCUMENT<br/><i>hash & confidence</i>"]
         SO["SA_SERVICE_ORDER<br/><i>pricing authority</i>"]
-        OS["SA_ORDER_SERVICE<br/><i>service lines</i>"]
-        LOC["SA_LOCATION"]
+        OS["SA_ORDER_SERVICE<br/><i>contracted lines</i>"]
+        LOC["SA_LOCATION<br/><i>normalized key + geo</i>"]
         IREF["INVOICES_REF<br/><i>invoice headers</i>"]
-        CHARGE["SA_INVOICE_CHARGE<br/><i>invoice lines</i>"]
+        CHARGE["SA_INVOICE_CHARGE<br/><i>enriched lines + raw_record</i>"]
         SI["SA_SERVICE_INSTANCE<br/><i>circuit digital twin</i>"]
-        ANOM["ANOMALIES<br/><i>detected divergence</i>"]
+        OBS["SA_TELEMETRY_OBSERVATION<br/><i>QoE & utilization</i>"]
+        CFG["SA_RULE_CONFIG &<br/>DATA_QUALITY_EXCEPTION"]
+        ANOM["ANOMALIES<br/><i>prompt hash + direction</i>"]
     end
 
-    subgraph USAC["USAC_RHC_SCHEMA — reimbursement context"]
-        FRN["USAC_FRN<br/><i>funding requests</i>"]
-        HCP["USAC_HCP<br/><i>provider sites</i>"]
-        CREDIT["USAC_CREDIT<br/><i>credit events</i>"]
+    subgraph VINV["VENDOR_INVENTORY"]
+        SINV["SERVICE_INVENTORY<br/><i>monthly circuit snapshots</i>"]
+        XREF["SOF_CIRCUIT_INVENTORY_XREF"]
     end
 
-    subgraph EXT["INVOICE_EXTRACT_SCHEMA — LLM extraction"]
-        LEX["LLM_INVOICE_EXTRACT<br/><i>header + telemetry</i>"]
-        LLINE["LLM_INVOICE_LINE<br/><i>line items + service_id</i>"]
+    subgraph USAC["USAC_RHC_SCHEMA"]
+        FRN["USAC_FRN"]
+        HCP["USAC_HCP"]
+        CREDIT["USAC_CREDIT"]
+    end
+
+    subgraph EXT["INVOICE_EXTRACT_SCHEMA"]
+        LEX["LLM_INVOICE_EXTRACT"]
+        LLINE["LLM_INVOICE_LINE"]
     end
 
     DOC --> SO
@@ -157,346 +127,155 @@ flowchart TB
     SI --> CHARGE
 
     CHARGE --> ANOM
-    SO --> ANOM
-    CONTRACTS --> ANOM
-    SI --> ANOM
-
-    FRN --> CREDIT
-    HCP --> CREDIT
-    LEX --> LLINE
-
-    CREDIT -. "related_circuit = service_id" .-> CHARGE
+    SINV --> ANOM
+    OBS --> ANOM
+    CFG --> ANOM
+    CREDIT -. "related_circuit = circuit_id" .-> CHARGE
     LLINE -. "service_id join" .-> CREDIT
     LLINE -. "service_id join" .-> OS
 
     classDef have fill:#0b6e4f,stroke:#073b29,color:#fff
-    classDef future fill:#6b7280,stroke:#374151,color:#fff
     classDef anom fill:#b45309,stroke:#7c3f08,color:#fff
-    class CONTRACTS,DOC,SO,OS,LOC,IREF,CHARGE,SI have
-    class FRN,HCP,CREDIT,LEX,LLINE have
+    class CONTRACTS,DOC,SO,OS,LOC,IREF,CHARGE,SI,OBS,CFG,SINV,XREF,FRN,HCP,CREDIT,LEX,LLINE have
     class ANOM anom
 ```
 
-**The join that ties Telecom Audit Portal together:** carrier service identifiers (e.g. Apex Fiber's `900030-INET-AFN`) appear in **all three schemas** —
-`SA_INVOICE_CHARGE.circuit_id`, `USAC_CREDIT.related_circuit`, and
-`LLM_INVOICE_LINE.service_id`. That common key is what lets anomaly detection
-cross-reference billing, reimbursement, and extraction in a single query.
-
-### 3.1 Cosmos DB — circuit-level inventory snapshots
-
-In addition to Snowflake, the inventory pipeline writes one Cosmos document **per
-circuit** (partition key: `vendor_name`, document id: `circuit_id`) into the
-**`inventory` container**. Each document holds the full circuit record for the
-**latest ingested snapshot** — a freshness guard prevents an older upload from
-overwriting a newer snapshot already in Cosmos (compares parsed `snapshot_date`
-values; requires both to be valid ISO dates before skipping). The document
-carries:
-
-- `source_blob_path` — the original blob URL (SAS tokens stripped)
-- `processed_blob_path` — URL after the file moves to `processed/csv/`
-- `snapshot_date` — ISO date; a freshness guard prevents an older upload from
-  overwriting a newer snapshot already in Cosmos
-
-These documents are the fast-lookup operational store for "what does this circuit
-look like right now?" without a Snowflake query. The Snowflake `SERVICE_INVENTORY`
-table remains the canonical analytics source.
+### Operational Fast-Lookup Store (Azure Cosmos DB)
+Alongside Snowflake analytical storage, Event Hub bridges maintain single-document circuit and credit views in Cosmos DB (`telecom_audit` database):
+- `inventory` (partitioned by `vendor_name`, ID `circuit_id`) — latest snapshot per circuit protected by an ISO `snapshot_date` freshness guard so older uploads never overwrite newer snapshots.
+- `service-orders` (partitioned by `vendor_name`, ID `circuit_id`) — canonical contracted terms and inline PDF URL attachments.
+- `usac-credits` (partitioned by `vendor_name`, ID `source_row_hash`) — deduplicated USAC credit records.
 
 ---
 
-## 4. End-to-end data flow
+## 4. End-to-End Execution Flow
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Carrier
-    participant Blob as Azure Blob
-    participant Func as SA Function App
-    participant Snow as Snowflake (Snowpark)
+    participant Source as Carrier / Telemetry / USAC
+    participant Blob as Azure Blob Storage
+    participant Func as Azure Function App
+    participant Snow as Snowflake (Streams + Snowpark)
     participant EH as sa-anomalies Event Hub
-    participant Down as Dispute / BI
+    participant Down as Downstream UI & Dispute Ops
 
-    Note over Carrier,Func: INGEST — expected state
-    Carrier->>Func: POST /api/sa_sub_ingest_service_order (structured) OR PDF → Blob
-    Func->>Snow: structured → MERGE SA_SERVICE_ORDER + SA_ORDER_SERVICE
-    Snow-->>Snow: PDF → INSERT SA_DOCUMENT (extraction deferred to v2)
+    Note over Source,Func: INGEST — Expected, Deployed, USAC & Telemetry
+    Source->>Blob: Upload SOF PDF / Inventory CSV / USAC CSV
+    Blob-->>Func: Blob triggers -> Event Hubs
+    Func->>Snow: MERGE SA_SERVICE_ORDER, SERVICE_INVENTORY, USAC_*
+    Source->>Snow: Sync QOE_LIVE_FEAT_SDWAN_LINK_5M & LIVE_SCORE -> SA_TELEMETRY_OBSERVATION
 
-    Note over Carrier,Func: INGEST — charged state
-    Carrier->>Func: invoice (via SA invoice MS Event Hub)
-    Func->>Snow: sa_sub_bridge_invoice → MERGE INVOICES_REF
+    Note over Source,Snow: INGEST — Charged State
+    Source->>Snow: INVOICES_REF or LLM_INVOICE_EXTRACT / LLM_INVOICE_LINE
+    Snow-->>Snow: Streams wake INVOICES_REF_ANOMALY_TASK (<= 1m)
 
-    Note over Func,Snow: ANALYZE
-    Func->>Snow: POST /api/sa_sub_trigger_analysis → CALL sp_compare_invoice_to_contract
-    Snow-->>Snow: match invoice lines → SA_INVOICE_CHARGE (delta_pct)
-    Func->>Snow: CALL sp_detect_anomalies(invoice_id)
-    Snow-->>Snow: run rule checks + Cortex LLM review → ANOMALIES
+    Note over Snow: COMPARE, DETECT & AUDIT
+    Snow->>Snow: SP_PROCESS_STREAM_ANOMALIES() -> SP_COMPARE_INVOICE_TO_CONTRACT
+    Snow->>Snow: SP_DETECT_ANOMALIES + four_way_rules + SA_RULE_CONFIG
+    Snow->>Snow: Top-10 PRICE_VARIANCE -> Cortex COMPLETE (prompt v2.0.0 + hash)
+    Snow-->>Snow: MERGE ANOMALIES + writeback anomaly_status (PASS/WARNING/FAIL)
 
-    Note over Func,Down: PUBLISH
-    Func->>Snow: POST /api/sa_sub_publish_anomaly → read ANOMALIES rows
-    Func->>EH: emit anomaly events
-    EH->>Down: dispute workflow + Telecom Audit Portal UI / Cortex Analyst
+    Note over Func,Down: PUBLISH & ANALYZE
+    Func->>Snow: POST /api/sa_sub_publish_anomaly -> read ANOMALIES
+    Func->>EH: Emit anomaly events with OTel trace context
+    EH->>Down: Dispute workflow, Cortex Analyst & Streamlit Explorer
 ```
 
 ---
 
-## 5. Inside `sp_detect_anomalies` — the engine
+## 5. Inside the Unified Detection Engine
 
-This is the heart of the system. It runs **rule-based checks** first (deterministic,
-cheap), then a **Cortex LLM narrative review** for price variances (explainable
-reasoning for Finance). Every run is idempotent — it purges prior anomalies for the
-invoice before inserting, so re-running produces a deterministic set.
+Per [ADR-002](../adr/ADR-002-snowflake-streams-tasks-and-single-engine-consolidation.md), detection runs exclusively in Snowpark (`sp_detect_anomalies.py` + `four_way_rules.py`):
 
-```mermaid
-flowchart TB
-    START(["sp_detect_anomalies(invoice_id)"]):::have
-    PURGE["Purge prior ANOMALIES<br/>for this invoice_id<br/>(idempotent re-run)"]:::have
-    LOAD["Load SA_INVOICE_CHARGE rows<br/>joined to SA_ORDER_SERVICE<br/>+ SA_SERVICE_ORDER + CONTRACTS"]:::have
-
-    START --> PURGE --> LOAD --> RULES
-
-    subgraph RULES["Rule-based checks (deterministic)"]
-        direction TB
-        R1["_check_price_variance<br/>→ PRICE_VARIANCE"]
-        R2["_check_unauthorized_nrc<br/>→ UNAUTHORIZED_NRC"]
-        R3["_check_duplicate_billing<br/>→ DUPLICATE_BILLING"]
-        R4["_check_missing_billing<br/>→ MISSING_BILLING"]
-        R5["_check_phantom_billing<br/>→ PHANTOM_BILLING"]
-        R6["_check_bandwidth_mismatch<br/>→ BANDWIDTH_MISMATCH"]
-        R7["_check_contract_expiration<br/>→ CONTRACT_EXPIRATION"]
-        R8["_check_orphan_circuit<br/>→ ORPHAN_CIRCUIT"]
-    end
-
-    RULES --> LLM
-    LLM["Cortex LLM review of price variances<br/>→ PRICE_VARIANCE (detection_method='llm')<br/><i>narrative reasoning for Finance</i>"]:::have
-    LLM --> WRITE
-    WRITE["INSERT into ANOMALIES<br/>(type, severity, delta_pct,<br/>detection_method, cortex_reasoning)"]:::anom
-    WRITE --> DONE(["return JSON summary"]):::have
-
-    classDef have fill:#0b6e4f,stroke:#073b29,color:#fff
-    classDef anom fill:#b45309,stroke:#7c3f08,color:#fff
-    class R1,R2,R3,R4,R5,R6,R7,R8 have
-```
-
-**Two detection methods, one table:**
-
-- `detection_method = 'rule'` — deterministic SQL/Python logic; fast; no LLM cost.
-- `detection_method = 'llm'` — Cortex `COMPLETE` reviews flagged price variances and
-  writes a human-readable `cortex_reasoning` VARIANT so Finance gets a "why" with
-  each dispute.
+1. **Snapshot Alignment & Line Enrichment:** `sp_compare_invoice_to_contract` anchors inventory lookups to `DATE_TRUNC('MONTH', invoice_date)`, nets same-month reversal credits, prorates partial billing periods, computes weighted `match_confidence` ([ADR-004](../adr/ADR-004-hybrid-extraction-and-confidence-review-gates.md)), and upserts `SA_INVOICE_CHARGE` keyed by `(invoice_id, line_index)`.
+2. **Deterministic Rules (`detection_method = 'rule'`):** Runs 12 core invoice/SOF/inventory rules (`sp_detect_anomalies.py`) plus 4-way, telemetry, and USAC rules (`four_way_rules.py`) governed by `SA_RULE_CONFIG` thresholds ([ADR-003](../adr/ADR-003-configurable-severity-and-asymmetric-price-variance.md), [ADR-005](../adr/ADR-005-four-way-reconciliation-usac-and-telemetry-integration.md)).
+3. **Asymmetric Price Variance (`billing_direction`):** Overbilling escalates across `5% / 15% / 30% / 50%` (`low -> medium -> high -> critical`); underbilling logs at `low` (`billing_direction = 'underbilling'`) so finance tracks true-ups without distorting dispute risk.
+4. **Cortex LLM Review (`detection_method = 'llm'`):** Evaluates top-10 `PRICE_VARIANCE` rows using `SNOWFLAKE.CORTEX.COMPLETE` (`mistral-large2`), persisting `cortex_reasoning`, `_PROMPT_VERSION = "v2.0.0"`, `_PROMPT_HASH`, and `model_id` onto `ANOMALIES`.
+5. **Idempotent Persistence:** Refreshes `rule`/`llm` anomalies transactionally while preserving duplicate-circuit natural keys (`invoice_id`, `anomaly_type`, `detection_method`, `charge_id`) and operator status.
 
 ---
 
-## 6. The anomaly taxonomy
-
-### 6.1 What each anomaly compares
+## 6. Anomaly Taxonomy Overview
 
 ```mermaid
 mindmap
   root((ANOMALIES))
-    Commercial (charged vs expected)
+    Commercial (Charged vs Expected)
       PRICE_VARIANCE
-      UNAUTHORIZED_NRC
-      DUPLICATE_BILLING
+      PRICE_VARIANCE_SOF
+      DUPLICATE_CIRCUIT_ON_INVOICE
       MISSING_BILLING
+      MISSING_CONTRACTED_CHARGE
       PHANTOM_BILLING
-      CONTRACT_EXPIRATION
-    Technical (charged vs ordered)
+      UNCONTRACTED_SERVICE
+      UNKNOWN_CREDIT
+    Provisioning & Lifecycle (Expected vs Deployed vs Charged)
       BANDWIDTH_MISMATCH
-      ORPHAN_CIRCUIT
-      SLA_MISMATCH
+      INCORRECT_MAPPING
       INVENTORY_DRIFT
-    Reimbursement (USAC cross-schema)
+      DISCONNECTED_BILLING
+      DISCONNECTED_STILL_BILLED
+    Telemetry & SLA (Observed vs Expected & Charged)
+      IDLE_CIRCUIT
+      SLA_MISMATCH
+    Federal Subsidy (Charged vs USAC RHC)
       REIMBURSEMENT_GAP
       DOUBLE_REIMBURSEMENT
       CREDIT_VS_INVOICE_MISMATCH
-      DISCONNECTED_BILLED
       ORPHAN_CREDIT
-    Extraction (LLM quality)
-      DUPLICATE_LLM_EXTRACT
-      LOW_CONFIDENCE_EXTRACT
-      SHIPTO_NOT_IN_HCP
-      INVOICE_VS_USAC_REIMBURSEMENT_GAP
 ```
 
-### 6.2 Status of each anomaly type
+See [Anomaly Rule Inventory](./anomaly-rule-inventory.md) for rule-by-rule implementation details, tables, thresholds, and confidence gates.
 
-| Anomaly | Compares | Data needed | Status |
+---
+
+## 7. Companion Telemetry Integration (`healthcare-network-qoe`)
+
+The fourth reconciliation pillar (**OBSERVED**) connects directly to the open-source [`healthcare-network-qoe`](https://github.com/think1stforever/healthcare-network-qoe) Snowflake tables inside `HEALTH_OPS_DB.STG_OBSERVE`:
+
+| Companion Source Table | Key Telemetry Signals | Target Column(s) in `SA_TELEMETRY_OBSERVATION` | Anomaly Rules Driven |
 |---|---|---|---|
-| **PRICE_VARIANCE** | invoice amount vs contract MRC | SA_INVOICE_CHARGE + SA_ORDER_SERVICE | ✅ live (rule + LLM) |
-| **UNAUTHORIZED_NRC** | invoice NRC vs order | SA_INVOICE_CHARGE | ✅ live |
-| **DUPLICATE_BILLING** | multiple charges, same service+period | SA_INVOICE_CHARGE | ✅ live |
-| **MISSING_BILLING** | active service, no charge | SA_ORDER_SERVICE + SA_INVOICE_CHARGE | ✅ live |
-| **PHANTOM_BILLING** | charge with no contract | SA_INVOICE_CHARGE | ✅ live |
-| **BANDWIDTH_MISMATCH** | billed vs ordered bandwidth | SA_INVOICE_CHARGE | ✅ live |
-| **CONTRACT_EXPIRATION** | billing past term end | SA_SERVICE_ORDER | ✅ live |
-| **ORPHAN_CIRCUIT** | charge references unknown circuit | SA_INVOICE_CHARGE + SA_SERVICE_INSTANCE | ✅ live |
-| **SLA_MISMATCH** | billed vs contracted SLA | SA_ORDER_SERVICE (+ carrier SLA) | ⚠️ schema comment only, not emitted |
-| **INVENTORY_DRIFT** | provisioned vs ordered | carrier inventory feed | ⚠️ data pipeline live; detection rule pending |
-| **REIMBURSEMENT_GAP** | billed but no USAC credit | SA_INVOICE_CHARGE + USAC_CREDIT | 🔜 needs USAC data load |
-| **DOUBLE_REIMBURSEMENT** | same circuit+period in 2 credits | USAC_CREDIT | 🔜 needs USAC data load |
-| **CREDIT_VS_INVOICE_MISMATCH** | credit ≠ invoice × discount | USAC_CREDIT + SA_INVOICE_CHARGE | 🔜 needs USAC data load |
-| **DISCONNECTED_BILLED** | HCP disconnected but credit posted | USAC_HCP + USAC_CREDIT | 🔜 needs USAC data load |
-| **ORPHAN_CREDIT** | USAC credit, no matching charge | USAC_CREDIT + SA_INVOICE_CHARGE | 🔜 needs USAC data load |
-| **DUPLICATE_LLM_EXTRACT** | same invoice extracted twice, diff total | LLM_INVOICE_EXTRACT | 🔜 needs anomaly code |
-| **LOW_CONFIDENCE_EXTRACT** | extraction confidence below threshold | LLM_INVOICE_EXTRACT | 🔜 needs anomaly code |
-| **SHIPTO_NOT_IN_HCP** | billed site not a known HCP | LLM_INVOICE_LINE + USAC_HCP | 🔜 needs both feeds |
-| **INVOICE_VS_USAC_REIMBURSEMENT_GAP** | LLM line billed, no USAC credit | LLM_INVOICE_LINE + USAC_CREDIT | 🔜 needs both feeds |
+| `QOE_LIVE_FEAT_SDWAN_LINK_5M` | `link_up`, `link_silent`, `link_state`, `n_link_success_polls`, latency/jitter/loss percentiles, `site_code`, `link_id` | `availability_pct`, `avg_utilization_pct`, `active_days_30d`, `last_seen_at`, `site_code` | `IDLE_CIRCUIT`, `SLA_MISMATCH`, `DISCONNECTED_STILL_BILLED` |
+| `QOE_DASHBOARD_LIVE_SCORE` | Composite `QOE_SCORE` (`0–10`), `QOE_BAND` (`GOOD`/`FAIR`/`POOR`), `CONNECTIVITY_SCORE`, `NETWORK_QUALITY_SCORE` | `mean_qoe_score` | `SLA_MISMATCH` (`mean_qoe_score < 6.0` floor) |
 
 ---
 
-## 7. Cross-schema enrichment — how the new schemas plug in
+## 8. Azure vs. Snowflake — Responsibility Boundary
 
-Two sibling schemas (`USAC_RHC_SCHEMA`, `INVOICE_EXTRACT_SCHEMA`) are introduced
-in companion PRs (#14 and #15). They exist specifically to give anomaly detection
-more context than billing-vs-contract alone.
+The platform enforces a clean architectural split between Azure and Snowflake:
 
-```mermaid
-flowchart LR
-    subgraph CHARGED["CHARGED state"]
-        CHARGE["SA_INVOICE_CHARGE<br/>circuit_id"]
-        LLINE["LLM_INVOICE_LINE<br/>service_id"]
-    end
-    subgraph REIMB["REIMBURSEMENT context"]
-        CREDIT["USAC_CREDIT<br/>related_circuit"]
-        HCP["USAC_HCP<br/>rural_status"]
-    end
-    subgraph EXPECTED["EXPECTED state"]
-        OS["SA_ORDER_SERVICE<br/>mrc / bandwidth"]
-    end
+> **Azure orchestrates, authenticates, and moves bytes. Snowflake stores, triggers, compares, and reasons.**  
+> Data gravity stays in Snowflake; the Function App never pulls multi-row invoice or inventory datasets into application memory for business comparison.
 
-    CHARGE -- "circuit_id = related_circuit" --> CREDIT
-    LLINE -- "service_id = related_circuit" --> CREDIT
-    LLINE -- "service_id" --> OS
-    CREDIT --> HCP
-
-    CHARGE --> A1["REIMBURSEMENT_GAP<br/>DOUBLE_REIMBURSEMENT<br/>CREDIT_VS_INVOICE_MISMATCH"]:::anom
-    HCP --> A2["DISCONNECTED_BILLED<br/>SHIPTO_NOT_IN_HCP"]:::anom
-    LLINE --> A3["DUPLICATE_LLM_EXTRACT<br/>LOW_CONFIDENCE_EXTRACT"]:::anom
-
-    classDef have fill:#0b6e4f,stroke:#073b29,color:#fff
-    classDef anom fill:#b45309,stroke:#7c3f08,color:#fff
-    class CHARGE,LLINE,CREDIT,HCP,OS have
-```
-
-**Worked example (from the live data):** the Apex Fiber invoice loaded on
-A typical multi-circuit invoice contains multiple distinct `service_id`s. The moment the USAC FY2026 Credit
-Report CSV is loaded into `USAC_CREDIT`, the
-`service_id = related_circuit` join lights up and every Apex Fiber circuit
-that's billed-but-not-reimbursed surfaces as a `REIMBURSEMENT_GAP` anomaly.
-
----
-
-## 8. Deployment view — what runs where
+### 8.1 Responsibility Boundary Diagram
 
 ```mermaid
 flowchart TB
-    subgraph AZURE["Azure (per environment: dev / stage / prod)"]
-        subgraph FUNCAPP["SA Function App (Python 3.12, ASE-hosted)"]
-            MAIN["sa_func_main<br/>HTTP router:<br/>/health, /contracts/sas, /anomalies"]
-            INGC["sa_sub_ingest_contract<br/>(Blob trigger)"]
-            INGINV["sa_sub_ingest_inventory<br/>(Blob trigger — sa-inventory/incoming/csv)"]
-            INGSO["sa_sub_ingest_service_order<br/>(HTTP /api/sa_sub_ingest_service_order)"]
-            BRIDGE["sa_sub_bridge_invoice<br/>(Event Hub trigger)"]
-            BRIDGEINV["sa_sub_bridge_inventory<br/>(Event Hub — eh-sa-inventory)<br/>CSV → Snowflake + emits InventoryBridged"]
-            BRIDGEINVC["sa_sub_bridge_inventory_cosmos<br/>(Event Hub — eh-sa-inventory-bridged)<br/>InventoryBridged → Cosmos circuit docs"]
-            SOFCON["sa_sub_sof_consumer<br/>(Event Hub — eh-sa-service-order-form)<br/>routes SOF by file type"]
-            SOFAN["sa_sub_sof_analysis<br/>(Event Hub — eh-sa-sof-analysis)<br/>Azure OpenAI SOF extraction"]
-            SOFRES["sa_sub_sof_consumer_result<br/>(Event Hub) → emits SOFExtracted"]
-            SOFBR["sa_sub_bridge_sof<br/>(Event Hub — cg-sof-bridge)<br/>SOFExtracted → SA_SERVICE_ORDER"]
-            TRIG["sa_sub_trigger_analysis<br/>(HTTP /api/sa_sub_trigger_analysis)"]
-            PUB["sa_sub_publish_anomaly<br/>(HTTP /api/sa_sub_publish_anomaly)"]
-            UPL["sa_sub_upload_orderform<br/>(HTTP) mints SAS + uploads SOF PDFs"]
-            SHARED["src/shared<br/>(connectors, auth, logging, DLQ)"]
-        end
-        KV["Key Vault<br/>(Snowflake OAuth, EH conn)"]
-        BLOB["Blob: sa-contracts, sa-inventory, sa-orderforms"]
-        EHIN["Invoice MS Event Hub"]
-        EHINV["eh-sa-inventory / eh-sa-inventory-bridged"]
-        EHSOF["eh-sa-service-order-form / eh-sa-sof-analysis"]
-        EHOUT["sa-anomalies Event Hub"]
-        COSMOSINV["Cosmos DB<br/>inventory container<br/>(circuit-level docs)"]
-    end
-
-    subgraph SNOWFLAKE["Snowflake — TELECOM_AUDIT_DB"]
-        SCH1["SERVICE_AGREEMENTS<br/>9 tables"]
-        SCH2["USAC_RHC_SCHEMA<br/>3 tables"]
-        SCH3["INVOICE_EXTRACT_SCHEMA<br/>2 tables"]
-        PROCS["Snowpark procedures<br/>sp_extract_service_order<br/>sp_compare_invoice_to_contract<br/>sp_detect_anomalies"]
-        CORTEX["Cortex COMPLETE<br/>(LLM narrative review)"]
-        ANALYST["Cortex Analyst<br/>(semantic model → Telecom Audit Portal UI)"]
-    end
-
-    BLOB --> INGC
-    BLOB --> INGINV
-    INGC --> EHSOF
-    EHINV --> BRIDGEINV
-    EHINV --> BRIDGEINVC
-    EHSOF --> SOFCON
-    EHSOF --> SOFAN
-    EHSOF --> SOFRES
-    EHSOF --> SOFBR
-    EHIN --> BRIDGE
-    INGSO --> PROCS
-    BRIDGE --> SCH1
-    BRIDGEINV --> SCH1
-    BRIDGEINV --> EHINV
-    BRIDGEINVC --> COSMOSINV
-    SOFBR --> SCH1
-    TRIG --> PROCS
-    PROCS --> SCH1
-    PROCS --> CORTEX
-    PUB --> SCH1
-    PUB --> EHOUT
-    FUNCAPP -. OAuth .-> KV
-    SHARED -. managed identity .-> SNOWFLAKE
-    SCH1 --> ANALYST
-    SCH2 --> ANALYST
-    SCH3 --> ANALYST
-
-    classDef have fill:#0b6e4f,stroke:#073b29,color:#fff
-    class MAIN,INGC,INGINV,INGSO,BRIDGE,BRIDGEINV,BRIDGEINVC,SOFCON,SOFAN,SOFRES,SOFBR,TRIG,PUB,UPL,SHARED,KV,BLOB,EHIN,EHINV,EHSOF,EHOUT,COSMOSINV,SCH1,SCH2,SCH3,PROCS,CORTEX,ANALYST have
-```
-
----
-
-## 9. Azure vs Snowflake — what lives where
-
-The single most important architectural decision in SA is the **responsibility
-split between Azure and Snowflake**. Get this wrong and you either (a) pull large
-datasets out of Snowflake into Function App memory to compare them, or (b) try to
-make HTTP calls and manage secrets from inside Snowpark. Neither scales. The rule:
-
-> **Azure orchestrates and moves bytes. Snowflake stores, compares, and reasons.**
-> Data gravity stays in Snowflake; the Function App never holds business data in
-> memory longer than one request.
-
-### 9.1 The responsibility boundary
-
-```mermaid
-flowchart TB
-    subgraph AZ["AZURE — orchestration &amp; transport (stateless)"]
+    subgraph AZ["AZURE — Orchestration & Transport (Stateless)"]
         direction TB
-        AZ1["Receive triggers<br/>(HTTP, Blob, Event Hub)"]
-        AZ2["AuthN / AuthZ<br/>(managed identity, Key Vault)"]
-        AZ3["Mint upload SAS tokens"]
-        AZ4["Move bytes to a Snowflake stage<br/>(PUT / blob → stage)"]
-        AZ5["CALL Snowpark procedures<br/>(thin RPC, no business logic)"]
-        AZ6["Publish anomaly events<br/>→ sa-anomalies Event Hub"]
-        AZ7["CORS / SSRF guard / rate limit"]
+        AZ1["Receive external triggers<br/>(HTTP, Blob, Event Hub, Timer)"]
+        AZ2["AuthN / AuthZ & Secrets<br/>(Managed Identity, Entra JWT, Key Vault)"]
+        AZ3["Mint short-lived upload SAS tokens"]
+        AZ4["Parse/normalize ingress files -> Snowflake MERGE"]
+        AZ5["Cosmos operational cache & replay RPC<br/>(sa_sub_trigger_analysis)"]
+        AZ6["Publish anomaly & historical outbox events<br/>-> sa-anomalies Event Hub & DLQ"]
+        AZ7["CORS / SSRF allowlists / boundary validation"]
     end
 
-    subgraph SF["SNOWFLAKE — data, compute &amp; reasoning (stateful)"]
+    subgraph SF["SNOWFLAKE — Data, Automation & Reasoning (Stateful)"]
         direction TB
-        SF1["Store canonical model<br/>(3 schemas, all tables)"]
-        SF2["Extract structured data from PDFs<br/>(Cortex / Document AI)"]
-        SF3["Match invoice ↔ contract<br/>(sp_compare_invoice_to_contract)"]
-        SF4["Detect anomalies<br/>(sp_detect_anomalies — rules)"]
-        SF5["LLM narrative review<br/>(Cortex COMPLETE)"]
-        SF6["Cross-schema joins<br/>(USAC, invoice-extract)"]
-        SF7["Serve analytics<br/>(Cortex Analyst → Telecom Audit Portal UI)"]
+        SF1["Store 4-schema canonical model + _HISTORY"]
+        SF2["Stream + Task auto-orchestration<br/>(INVOICES_REF_ANOMALY_TASK)"]
+        SF3["Match invoice <-> inventory <-> SOF<br/>(sp_compare_invoice_to_contract)"]
+        SF4["Detect billing, 4-way, USAC & QoE anomalies<br/>(sp_detect_anomalies + four_way_rules)"]
+        SF5["LLM narrative review & prompt audit<br/>(Cortex COMPLETE + prompt_hash)"]
+        SF6["Governance config & quarantine<br/>(SA_RULE_CONFIG + DATA_QUALITY_EXCEPTION)"]
+        SF7["Serve NL & visual analytics<br/>(Cortex Analyst + Streamlit Explorer)"]
     end
 
-    AZ -->|"CALL ... (proc, args)"| SF
-    SF -->|"return JSON summary / result set"| AZ
+    AZ -->|"MERGE / CALL proc(args)"| SF
+    SF -->|"Return JSON summary / anomaly rows"| AZ
 
     classDef az fill:#0b5394,stroke:#073763,color:#fff
     classDef sf fill:#29b5e8,stroke:#0b5e7d,color:#04222e
@@ -504,165 +283,51 @@ flowchart TB
     class SF1,SF2,SF3,SF4,SF5,SF6,SF7 sf
 ```
 
-### 9.2 Decision rule — where does a new step belong?
+### 8.2 Placement Decision Rule
 
 ```mermaid
 flowchart TD
-    Q0(["New processing step to add"]) --> Q1{"Does it need<br/>data already in<br/>Snowflake?"}
-    Q1 -->|Yes| Q2{"Is it a comparison,<br/>aggregation, or<br/>LLM reasoning?"}
-    Q1 -->|No| Q3{"Is it a trigger,<br/>auth, secret, or<br/>byte transfer?"}
+    Q0(["New processing step to add"]) --> Q1{"Does it compare multiple rows<br/>or data already in Snowflake?"}
+    Q1 -->|Yes| Q2{"Is it matching, aggregation,<br/>rule evaluation, or LLM reasoning?"}
+    Q1 -->|No| Q3{"Is it an external webhook, auth,<br/>secret, or blob/Event Hub transport?"}
 
-    Q2 -->|Yes| SNOW["➜ SNOWFLAKE<br/>Snowpark procedure / SQL"]:::sf
-    Q2 -->|"No — just shaping<br/>one row for transport"| MAYBE{"Single row<br/>or whole set?"}
-    MAYBE -->|"Whole set"| SNOW
-    MAYBE -->|"Single row"| AZURE["➜ AZURE<br/>Function handler"]:::az
+    Q2 -->|Yes| SNOW["SNOWFLAKE<br/>Snowpark procedure / SQL / Task"]:::sf
+    Q2 -->|"No — single-row transport"| AZURE["AZURE<br/>Function App handler"]:::az
 
     Q3 -->|Yes| AZURE
-    Q3 -->|"No — it's actually<br/>business logic"| SNOW
+    Q3 -->|"No — stateful business logic"| SNOW
 
     classDef az fill:#0b5394,stroke:#073763,color:#fff
     classDef sf fill:#29b5e8,stroke:#0b5e7d,color:#04222e
 ```
 
-**Plain-English version:** if the step *touches more than one row of business data*
-or *makes a decision about that data*, it belongs in Snowflake. If it's a
-trigger, a credential, a CORS check, or moving a file, it belongs in Azure.
+### 8.3 Responsibility Matrix
 
-### 9.3 The split applied to each pipeline stage
-
-```mermaid
-flowchart LR
-    subgraph INGEST["Stage 1 — Ingest"]
-        direction TB
-        I_AZ["AZURE<br/>• receive upload / event<br/>• validate envelope<br/>• PUT to stage / MERGE header"]:::az
-        I_SF["SNOWFLAKE<br/>• COPY INTO landing<br/>• Cortex extract → canonical rows"]:::sf
-        I_AZ --> I_SF
-    end
-    subgraph ANALYZE["Stage 2 — Analyze"]
-        direction TB
-        A_AZ["AZURE<br/>• POST /api/sa_sub_trigger_analysis (invoice_id)<br/>• CALL proc, await result"]:::az
-        A_SF["SNOWFLAKE<br/>• match invoice ↔ contract<br/>• compute delta_pct<br/>• write SA_INVOICE_CHARGE"]:::sf
-        A_AZ --> A_SF
-    end
-    subgraph DETECT["Stage 3 — Detect"]
-        direction TB
-        D_AZ["AZURE<br/>• CALL sp_detect_anomalies"]:::az
-        D_SF["SNOWFLAKE<br/>• 8 rule checks<br/>• Cortex LLM review<br/>• write ANOMALIES"]:::sf
-        D_AZ --> D_SF
-    end
-    subgraph PUBLISH["Stage 4 — Publish"]
-        direction TB
-        P_SF["SNOWFLAKE<br/>• SELECT anomalies for invoice"]:::sf
-        P_AZ["AZURE<br/>• read result set<br/>• emit to sa-anomalies EH<br/>• never stores the rows"]:::az
-        P_SF --> P_AZ
-    end
-
-    INGEST --> ANALYZE --> DETECT --> PUBLISH
-
-    classDef az fill:#0b5394,stroke:#073763,color:#fff
-    classDef sf fill:#29b5e8,stroke:#0b5e7d,color:#04222e
-```
-
-### 9.4 Responsibility matrix
-
-| Concern | Azure (Function App) | Snowflake (Snowpark / Cortex) |
+| Concern | Azure (Function App) | Snowflake (Snowpark / Streams / Cortex) |
 |---|---|---|
-| Trigger / scheduling | ✅ HTTP, Blob, Event Hub triggers | ⬜ (future: Streams + Tasks) |
-| Authentication / secrets | ✅ managed identity, Key Vault | ⬜ |
-| Upload tokens (SAS) | ✅ mint short-lived SAS | ⬜ |
-| Byte transport (PDF/CSV/JSON → stage) | ✅ PUT / blob→stage | ⬜ |
-| Envelope validation (is this well-formed JSON?) | ✅ at the boundary | ⬜ |
-| **Canonical data storage** | ⬜ | ✅ all 3 schemas |
-| **PDF → structured extraction** | ⬜ | ✅ Cortex / Document AI |
-| **Invoice ↔ contract matching** | ⬜ | ✅ `sp_compare_invoice_to_contract` |
-| **Anomaly detection rules** | ⬜ | ✅ `sp_detect_anomalies` |
-| **LLM narrative reasoning** | ⬜ | ✅ Cortex `COMPLETE` |
-| **Cross-schema enrichment joins** | ⬜ | ✅ USAC / invoice-extract |
-| Anomaly event publish | ✅ read result, emit to EH | ⬜ |
-| Analytics / NL query | ⬜ | ✅ Cortex Analyst → Telecom Audit Portal UI |
-| CORS / SSRF guard / rate limit | ✅ at the HTTP edge | ⬜ |
-
-### 9.5 Anti-patterns to avoid (call these out in review)
-
-```mermaid
-flowchart TB
-    BAD1["❌ Pull SA_INVOICE_CHARGE rows into<br/>the Function App and compare in Python"]:::bad
-    GOOD1["✅ CALL a Snowpark proc that compares<br/>in-database, return only the summary"]:::good
-    BAD2["❌ Make outbound HTTP / manage vendor<br/>secrets from inside Snowpark"]:::bad
-    GOOD2["✅ Azure holds secrets + makes calls;<br/>Snowflake gets clean rows on a stage"]:::good
-    BAD3["❌ Put business thresholds (delta_pct,<br/>severity cutoffs) in Function App code"]:::bad
-    GOOD3["✅ Thresholds live with the data in the<br/>Snowpark procedure / config table"]:::good
-
-    BAD1 -.fix.-> GOOD1
-    BAD2 -.fix.-> GOOD2
-    BAD3 -.fix.-> GOOD3
-
-    classDef bad fill:#7f1d1d,stroke:#450a0a,color:#fff
-    classDef good fill:#0b6e4f,stroke:#073b29,color:#fff
-```
+| External HTTP, Blob & Event Hub ingress | ✅ Triggers & envelope validation | — |
+| Internal change-driven scheduling | — | ✅ Streams + `INVOICES_REF_ANOMALY_TASK` |
+| AuthN / AuthZ, Key Vault & SAS minting | ✅ Managed Identity, Entra JWT, Key Vault | — |
+| PDF layout OCR & structured SOF JSON extraction | ✅ Document Intelligence + Azure OpenAI (`sof_analysis.py`) | ✅ Fallback extraction (`sp_extract_service_order`) |
+| Canonical storage, history & governance exceptions | — | ✅ All 4 schemas + `DATA_QUALITY_EXCEPTION` |
+| Invoice ↔ inventory ↔ SOF matching & scoring | — | ✅ `sp_compare_invoice_to_contract` + `compute_match_confidence` |
+| Configurable thresholds (`SA_RULE_CONFIG`) | — | ✅ Database-driven config table |
+| Billing, 4-way, USAC & telemetry rules | — | ✅ `sp_detect_anomalies` + `four_way_rules.py` |
+| Narrative variance reasoning & prompt audit | — | ✅ Cortex `COMPLETE` + `prompt_version` / `prompt_hash` |
+| Outbound Event Hub & DLQ dispatch | ✅ `sa_sub_publish_anomaly` + `send_to_dlq` | — |
+| Natural-language BI & anomaly dashboard | — | ✅ Cortex Analyst + Streamlit Anomaly Explorer |
 
 ---
 
-## 10. What is live vs pending
-
-```mermaid
-flowchart LR
-    subgraph LIVE["✅ Live in v1"]
-        L1["EXPECTED: Service Order ingestion (structured + PDF via SOF pipeline); SOF LLM extraction live"]
-        L2["CHARGED: invoice bridge + matching"]
-        L3["8 rule anomalies + LLM price-variance review; invoice anomaly_status (PASS/WARNING/FAIL)"]
-        L4["USAC_RHC_SCHEMA + INVOICE_EXTRACT_SCHEMA (created, Apex Fiber loaded)"]
-        L5["sa-anomalies Event Hub publish"]
-        L6["DEPLOYED: carrier inventory pipeline live (sa_sub_bridge_inventory → Snowflake + Cosmos per-circuit docs)<br/>One Cosmos doc per circuit (latest snapshot wins); freshness guard prevents older uploads overwriting newer data"]
-    end
-    subgraph PENDING["🔜 Pending feeds / code"]
-        P1["USAC CSV loader → unlocks 5 reimbursement anomalies"]
-        P2["INVENTORY_DRIFT anomaly rule (data pipeline exists; detection rule pending)"]
-        P3["OBSERVED: Network Telemetry → idle-circuit detection (taxonomy TBD)"]
-        P4["ServiceNow/CMDB write-back of anomalies"]
-        P5["SLA_MISMATCH rule (schema comment only today)"]
-    end
-    LIVE --> PENDING
-
-    classDef have fill:#0b6e4f,stroke:#073b29,color:#fff
-    classDef future fill:#6b7280,stroke:#374151,color:#fff
-    class L1,L2,L3,L4,L5,L6 have
-    class P1,P2,P3,P4,P5 future
-```
-
----
-
-## 11. References
+## 9. References
 
 | Topic | Document |
 |---|---|
-| Deployment phases + known spec gaps | [ROADMAP.md](./ROADMAP.md) |
-| USAC schema + CSV mapping | [docs/plans/usac-rhc-data-ingestion.md](../plans/usac-rhc-data-ingestion.md) |
-| LLM invoice extract schema | [docs/plans/llm-invoice-extract-ingestion.md](../plans/llm-invoice-extract-ingestion.md) |
-| Snowflake role hierarchy | [docs/standards/snowflake_role_management_standards.md](../standards/snowflake_role_management_standards.md) |
-| Core table DDL | [db/schema/003_tables.sql](../../db/schema/003_tables.sql) |
-| Anomaly engine | [db/snowpark/procedures/sp_detect_anomalies.py](../../db/snowpark/procedures/sp_detect_anomalies.py) |
-
----
-
-## 12. Talking points for the dev-team review
-
-1. **Snowflake-native by design.** The Function App is a thin orchestrator; all
-   comparison and anomaly logic is Snowpark inside Snowflake. This keeps data
-   gravity where the data is and lets Cortex Analyst expose anomalies to the Telecom Audit Portal
-   UI without another hop.
-2. **The four-state model is the mental model.** Every anomaly is "two of {expected,
-   deployed, charged, observed} disagree." New anomaly types slot into that frame.
-3. **Common circuit key is the integration seam.** `circuit_id` / `related_circuit`
-   / `service_id` is the same carrier identifier across all three schemas — that's
-   what makes cross-schema enrichment a single JOIN, not an ETL project.
-4. **Idempotent + explainable.** Re-running detection is deterministic (purge then
-   insert); LLM review attaches human-readable reasoning for Finance disputes.
-5. **v1 covers commercial anomalies; v2 adds inventory + telemetry + reimbursement.**
-   The schema is already shaped for all of them — we're waiting on feeds, not
-   redesigns.
-6. **Azure orchestrates, Snowflake reasons (see [§9](#9-azure-vs-snowflake--what-lives-where)).**
-   The boundary test is simple: if a step touches more than one row of business data
-   or makes a decision about it, it's Snowpark; if it's a trigger, a credential, a
-   CORS check, or moving a file, it's the Function App. Keep thresholds and matching
-   logic out of Azure code so they live with the data.
+| Architecture Decision Records (ADR-001 – ADR-005) | [docs/adr/README.md](../adr/README.md) |
+| Rule-by-rule implementation catalog | [docs/architecture/anomaly-rule-inventory.md](./anomaly-rule-inventory.md) |
+| Circuit ID & address normalization contract | [docs/architecture/circuit-connection-key.md](./circuit-connection-key.md) |
+| USAC RHC ingestion & reimbursement audit | [docs/guides/usac-rhc-ingestion.md](../guides/usac-rhc-ingestion.md) |
+| LLM invoice ingestion & stream triggers | [docs/guides/llm-invoice-ingestion.md](../guides/llm-invoice-ingestion.md) |
+| Snowflake role hierarchy & schema grants | [docs/guides/snowflake-role-hierarchy.md](../guides/snowflake-role-hierarchy.md) |
+| Core table DDL & migration `V1.0.61` | [003_tables.sql](../../db/schema/003_tables.sql), [V1.0.61](../../db/migrations/V1.0.61__adr_governance_confidence_and_four_way_rules.sql) |
+| Snowpark detection & 4-way rule engines | [sp_detect_anomalies.py](../../db/snowpark/procedures/sp_detect_anomalies.py), [four_way_rules.py](../../db/snowpark/procedures/four_way_rules.py) |

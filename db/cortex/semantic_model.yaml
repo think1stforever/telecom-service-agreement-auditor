@@ -99,6 +99,9 @@ tables:
       - billing_period_start
       - billing_period_end
       - created_at
+    measures:
+      - name: match_confidence
+        expr: match_confidence
 
   - name: SA_SERVICE_INSTANCE
     base_table:
@@ -114,6 +117,9 @@ tables:
     time_dimensions:
       - activated_date
       - deactivated_date
+    measures:
+      - name: match_confidence
+        expr: match_confidence
 
   - name: INVOICES_REF
     base_table:
@@ -144,10 +150,72 @@ tables:
       - service_instance_id
       - anomaly_type
       - severity
+      - billing_direction
       - detection_method
+      - prompt_version
+      - model_id
       - status
     time_dimensions:
       - detected_at
+
+  - name: SA_RULE_CONFIG
+    base_table:
+      database: TELECOM_AUDIT_DB_DEV
+      schema: SERVICE_AGREEMENTS
+      table: SA_RULE_CONFIG
+    dimensions:
+      - config_key
+      - config_value
+      - value_type
+      - description
+      - updated_by
+    time_dimensions:
+      - updated_at
+
+  - name: DATA_QUALITY_EXCEPTION
+    base_table:
+      database: TELECOM_AUDIT_DB_DEV
+      schema: SERVICE_AGREEMENTS
+      table: DATA_QUALITY_EXCEPTION
+    dimensions:
+      - exception_id
+      - source_table
+      - source_record_id
+      - rule_code
+      - severity
+      - field_name
+      - status
+      - owner
+    time_dimensions:
+      - created_at
+      - resolved_at
+      - updated_at
+
+  - name: SA_TELEMETRY_OBSERVATION
+    base_table:
+      database: TELECOM_AUDIT_DB_DEV
+      schema: SERVICE_AGREEMENTS
+      table: SA_TELEMETRY_OBSERVATION
+    dimensions:
+      - observation_id
+      - circuit_id
+      - normalized_circuit_id
+      - site_code
+      - source_system
+    time_dimensions:
+      - window_start
+      - window_end
+      - last_seen_at
+      - ingested_at
+    measures:
+      - name: avg_utilization_pct
+        expr: avg_utilization_pct
+      - name: active_days_30d
+        expr: active_days_30d
+      - name: mean_qoe_score
+        expr: mean_qoe_score
+      - name: availability_pct
+        expr: availability_pct
 
 metrics:
   - name: total_anomalies

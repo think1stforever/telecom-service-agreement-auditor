@@ -1,6 +1,6 @@
-# Telecom Audit Portal Environment Data Reset - Runbook
+# Telecom Service Agreement Auditor Environment Data Reset - Runbook
 
-Tooling to RESET and RESTORE Telecom Audit Portal data in the **dev** and
+Tooling to RESET and RESTORE Telecom Service Agreement Auditor data in the **dev** and
 **stage** environments only. Local-workstation operation.
 
 The canonical, linkable copy of this procedure lives in the team knowledge

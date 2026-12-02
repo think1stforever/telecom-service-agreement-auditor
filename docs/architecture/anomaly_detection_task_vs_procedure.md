@@ -1,137 +1,68 @@
-# Anomaly Detection Trigger: Snowflake Task vs. Application-Invoked Procedure
+# Anomaly Detection Trigger: Snowflake Streams + Tasks with HTTP Replay
 
-**Status:** Accepted (Task approach in use) — revisit if a second writer to `INVOICES_REF` appears
-**Date:** 2026-07-07
+**Status:** Accepted across all environments (`DEV`, `STAGE`, `PROD`) — see [ADR-002](../adr/ADR-002-snowflake-streams-tasks-and-single-engine-consolidation.md)
 
 ---
 
 ## Context
 
-When a new invoice lands in `INVOICES_REF`, the system runs anomaly detection
-(`sp_compare_invoice_to_contract` + `sp_detect_anomalies`) to reconcile the
-invoice against its contract / service order.
+Whenever new invoice headers or extracted line items land in Snowflake (`SERVICE_AGREEMENTS.INVOICES_REF` or `INVOICE_EXTRACT_SCHEMA.LLM_INVOICE_EXTRACT` / `LLM_INVOICE_LINE`), the platform runs `SP_COMPARE_INVOICE_TO_CONTRACT` and `SP_DETECT_ANOMALIES` to reconcile billed charges against carrier inventory, contracted SOFs, USAC credits, and telemetry observations.
 
-The **detection logic is already a set of stored procedures**. The open question
-is only *how those procedures get invoked*:
+Two complementary invocation paths exist for those Snowpark stored procedures:
 
-- **Option A — Snowflake Task (current):** a scheduled task, gated by a stream,
-  calls a wrapper procedure that drains new invoice rows and runs detection.
-- **Option B — Application-invoked procedure:** the ingestion function calls the
-  detection procedures directly, right after it writes the invoice.
-
-So this is **not** "task vs. stored procedure" — the procedures exist either way.
-It is **"task-based trigger vs. application-based trigger."**
+- **Primary Automated Path — Snowflake Streams + Task (`INVOICES_REF_ANOMALY_TASK`):** Append-only streams wake a scheduled Snowflake Task (`1 MINUTE` cadence, gated by `SYSTEM$STREAM_HAS_DATA`) to batch new invoices through `SP_PROCESS_STREAM_ANOMALIES()`.
+- **On-Demand Replay Path — HTTP Endpoint (`sa_sub_trigger_analysis`):** Synchronous RPC via `POST /api/sa_sub_trigger_analysis` for targeted re-evaluation when a late Service Order Form or corrected inventory snapshot lands.
 
 ---
 
-## Option A — Snowflake Task (current implementation)
-
-Created by migration `V1.0.2` and resumed by `V1.0.3`.
+## Primary Architecture — Streams + Task (`V1.0.2`, `V1.0.9`, `V1.0.12`)
 
 ```sql
+-- Append-only streams across both invoice ingress planes
 CREATE STREAM IF NOT EXISTS INVOICES_REF_STREAM
     ON TABLE INVOICES_REF APPEND_ONLY = TRUE;
+
+CREATE STREAM IF NOT EXISTS INVOICE_EXTRACT_SCHEMA.LLM_INVOICE_EXTRACT_STREAM
+    ON TABLE INVOICE_EXTRACT_SCHEMA.LLM_INVOICE_EXTRACT APPEND_ONLY = TRUE;
+
+CREATE STREAM IF NOT EXISTS INVOICE_EXTRACT_SCHEMA.LLM_INVOICE_LINE_STREAM
+    ON TABLE INVOICE_EXTRACT_SCHEMA.LLM_INVOICE_LINE APPEND_ONLY = TRUE;
 
 CREATE OR REPLACE TASK INVOICES_REF_ANOMALY_TASK
     WAREHOUSE = TELECOM_AUDIT_WH_S
     SCHEDULE  = '1 MINUTE'
     WHEN SYSTEM$STREAM_HAS_DATA('INVOICES_REF_STREAM')
+      OR SYSTEM$STREAM_HAS_DATA('INVOICE_EXTRACT_SCHEMA.LLM_INVOICE_EXTRACT_STREAM')
+      OR SYSTEM$STREAM_HAS_DATA('INVOICE_EXTRACT_SCHEMA.LLM_INVOICE_LINE_STREAM')
 AS
-    CALL sp_process_stream_anomalies();   -- drains stream, runs detection per invoice
+    CALL sp_process_stream_anomalies();
 ```
 
-**Flow:** `INVOICES_REF` insert → captured by `INVOICES_REF_STREAM` → task fires
-(≤ 1 min, only when stream has data) → `sp_process_stream_anomalies` → detection procs.
-
-### Pros
-- **Catches every new row regardless of writer.** Any path that inserts into
-  `INVOICES_REF` (function app, bulk load, backfill, manual insert, another
-  service) is picked up exactly once via the stream offset.
-- **Decoupled from ingestion.** Detection latency or failure never blocks or
-  fails the invoice write.
-- **Batched.** All pending rows are processed in a single warehouse spin-up.
-- **Self-contained in Snowflake** — no external orchestration.
-
-### Cons
-- **Requires `EXECUTE TASK ON ACCOUNT` on the task-owner role.** This is an
-  account-level grant that must be issued by an account admin and maintained per
-  environment. (It was missing on `TELECOM_AUDIT_DEV_ADMIN_ROLE` and had to be added.)
-- Ownership / `OPERATE` grant management (owner = DDL admin, `OPERATE` = ETL role).
-- A warehouse (`TELECOM_AUDIT_WH_S`) must exist and the owner must have `USAGE` on it.
-- Up to ~1 minute of trigger latency.
+### Operational Advantages
+- **Writer-Agnostic Capture:** Automatically processes every new invoice regardless of whether it originated from `sa_sub_bridge_invoice`, LLM PDF extraction, bulk historical loads, or manual backfills.
+- **Zero Idle Compute Cost:** `SYSTEM$STREAM_HAS_DATA(...)` skips warehouse spin-up whenever all three streams are empty.
+- **Ingestion Decoupling:** Extraction latency or temporary comparison errors never block blob/Event Hub acknowledgement.
+- **Task-Safe Ephemeral Staging (`V1.0.4`):** `sp_process_stream_anomalies.py` drains streams via a short-lived `TRANSIENT` table (`ANOMALY_PENDING_WORK`, immediately dropped after collecting `invoice_id`s), complying with Snowflake owner-rights task restrictions.
 
 ---
 
-## Option B — Application-Invoked Procedure
+## Comparison Matrix
 
-The single writer of `INVOICES_REF` is the `bridge_invoice` function
-(`sa_sub_bridge_invoice`), which `MERGE`s the invoice and already holds an open
-Snowflake connection as the ETL role. It would call the detection procedures for
-the just-written `invoice_id` immediately after the `MERGE` (errors logged,
-non-fatal).
-
-### Pros
-- **No task, no stream, no `EXECUTE TASK` grant, no ownership/resume management.**
-  The account-level privilege dependency disappears entirely.
-- **Works identically in every environment** with only `EXECUTE` on the
-  procedures — which the ETL role already has (this is how dev's manual path
-  runs today).
-- **Immediate** — detection runs synchronously with ingestion, no poll lag.
-- Simpler deploy: the stream + task migrations go away.
-
-### Cons
-- **Only covers invoices written by `bridge_invoice`.** Any other write path
-  (bulk load, backfill, another service, manual insert) would be **missed** —
-  there is no exactly-once safety net.
-- Couples detection to the ingestion path; a detection issue adds latency to (or
-  must be carefully isolated from) the ingestion call.
-- No batching — the warehouse spins up per invoice, which is more churn/cost at
-  high volume.
-
----
-
-## Comparison
-
-| Dimension | Option A — Task + Stream | Option B — App-invoked procedure |
+| Dimension | Streams + Task (Primary Automated) | HTTP Replay (`sa_sub_trigger_analysis`) |
 |---|---|---|
-| Catches non-app writers | ✅ yes (exactly-once via stream) | ❌ no (only `bridge_invoice`) |
-| Account-level privilege needed | ⚠️ `EXECUTE TASK ON ACCOUNT` per owner role | ✅ none (just `EXECUTE` on procs) |
-| Ownership / resume management | ⚠️ required | ✅ none |
-| Coupling to ingestion | ✅ decoupled | ⚠️ coupled |
-| Batching / cost at volume | ✅ batched, stream-gated | ⚠️ per-invoice warehouse spin-up |
-| Trigger latency | ~1 minute | immediate |
-| Deploy complexity | migrations for stream + task | none beyond app code |
-| Self-alignable without a DBA | ❌ dev needed an admin grant | ✅ yes |
+| Covers bulk & out-of-band writers | ✅ Yes (exactly-once stream offset) | Only invoked `invoice_id` |
+| Warehouse cost efficiency | ✅ Batched; zero cost when idle | Spins up per request |
+| Ingestion decoupling | ✅ Asynchronous | Synchronous |
+| Late SOF / backfill re-evaluation | Re-run via HTTP replay | ✅ Immediate on demand |
 
 ---
 
-## Decision
+## Environment Role Bindings
 
-**Keep Option A (Task) for now.** It provides exactly-once processing of every
-new `INVOICES_REF` row independent of the writer, which is the safer default while
-the ingestion topology may still evolve.
+Per [ADR-002](../adr/ADR-002-snowflake-streams-tasks-and-single-engine-consolidation.md) and the [Snowflake Role Hierarchy](../guides/snowflake-role-hierarchy.md), all three environments run `INVOICES_REF_ANOMALY_TASK` under consistent role bindings:
 
-**Switch to Option B if all of the following hold:**
-1. `bridge_invoice` is confirmed to be the **only** writer of `INVOICES_REF`.
-2. Per-invoice warehouse spin-up cost is acceptable at expected volume.
-3. Removing the `EXECUTE TASK ON ACCOUNT` dependency is desirable (e.g., the DBA
-   prefers not to maintain that account-level grant across environments).
-
-If Option B is adopted, retire `INVOICES_REF_STREAM` + `INVOICES_REF_ANOMALY_TASK`
-(strip from `V1.0.2`, drop `V1.0.3`) and add the procedure call to
-`bridge_invoice` after the `MERGE`.
-
----
-
-## Current status (2026-07-07)
-
-Option A is deployed and running (`state = started`) in all three environments:
-
-| Env | Database | Task owner | `OPERATE` grantee |
+| Environment | Database | Task Owner (`EXECUTE TASK ON ACCOUNT`) | `OPERATE` Grantee |
 |---|---|---|---|
-| dev | `TELECOM_AUDIT_DB_DEV` | `TELECOM_AUDIT_DEV_ADMIN_ROLE` | `TELECOM_AUDIT_DEV_ETL_ROLE` |
-| stage | `TELECOM_AUDIT_DB_STAGE` | `TELECOM_AUDIT_STAGE_ADMIN_ROLE` | `TELECOM_AUDIT_STAGE_ETL_ROLE` |
-| prod | `TELECOM_AUDIT_DB_PROD` | `TELECOM_AUDIT_PROD_ADMIN_ROLE` | `TELECOM_AUDIT_PROD_ETL_ROLE` |
-
-All three admin (owner) roles hold `EXECUTE TASK ON ACCOUNT`.
-
+| **dev** | `TELECOM_AUDIT_DB_DEV` | `TELECOM_AUDIT_DEV_ADMIN_ROLE` | `TELECOM_AUDIT_DEV_ETL_ROLE` |
+| **stage** | `TELECOM_AUDIT_DB_STAGE` | `TELECOM_AUDIT_STAGE_ADMIN_ROLE` | `TELECOM_AUDIT_STAGE_ETL_ROLE` |
+| **prod** | `TELECOM_AUDIT_DB_PROD` | `TELECOM_AUDIT_PROD_ADMIN_ROLE` | `TELECOM_AUDIT_PROD_ETL_ROLE` |

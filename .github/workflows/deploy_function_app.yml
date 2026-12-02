@@ -38,6 +38,7 @@ env:
 jobs:
   detect-environments:
     name: Detect Deployment Environments
+    if: vars.AZURE_CLIENT_ID != '' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       environments: ${{ steps.detect.outputs.environments }}

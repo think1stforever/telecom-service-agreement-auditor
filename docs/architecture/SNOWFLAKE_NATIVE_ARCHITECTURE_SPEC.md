@@ -2,7 +2,15 @@
 
 _Commercial Intelligence, Contract Extraction, Inventory Reconciliation, Invoice Validation, and Anomaly Detection_
 
-**Version 1.0 | Prepared for Contract Store Development Team**
+**Version 1.0 | Reference Specification**
+
+> [!NOTE]
+> **Implementation Mapping (`ADR-001` – `ADR-005`):** This specification served as the foundational blueprint for the platform. All architectural trade-offs and governance controls defined here have been reconciled and implemented in [`docs/adr/`](../adr/README.md):
+> - **Schema Topology ([ADR-001](../adr/ADR-001-domain-bounded-snowflake-schema-topology.md)):** Implemented as four domain-bounded schemas (`SERVICE_AGREEMENTS`, `VENDOR_INVENTORY`, `USAC_RHC_SCHEMA`, `INVOICE_EXTRACT_SCHEMA`) in `TELECOM_AUDIT_DB_{ENV}` with `DATA_QUALITY_EXCEPTION` and additive lineage/location/confidence columns (`V1.0.61`).
+> - **Automation & Engine ([ADR-002](../adr/ADR-002-snowflake-streams-tasks-and-single-engine-consolidation.md)):** Implemented via Snowflake Streams + Tasks (`INVOICES_REF_ANOMALY_TASK` -> `SP_PROCESS_STREAM_ANOMALIES`) and synchronous `_HISTORY` versioning in a single unified Snowpark engine.
+> - **Thresholds & Pricing ([ADR-003](../adr/ADR-003-configurable-severity-and-asymmetric-price-variance.md)):** Implemented via `SA_RULE_CONFIG` (`5%/15%/30%/50%`), asymmetric overbilling/underbilling severity (`classify_price_variance_severity`), and flat `MRC`/`NRC` + `CHARGE_TYPE`.
+> - **Extraction & Confidence ([ADR-004](../adr/ADR-004-hybrid-extraction-and-confidence-review-gates.md)):** Implemented via hybrid Azure DI/OpenAI + Cortex `COMPLETE`, weighted match confidence (`>= 0.85`), extraction confidence gates (`< 0.75`), and pinned prompt hashing (`_PROMPT_VERSION = "v2.0.0"`).
+> - **4-Way & Telemetry ([ADR-005](../adr/ADR-005-four-way-reconciliation-usac-and-telemetry-integration.md)):** Implemented via `SA_TELEMETRY_OBSERVATION` wired to [`healthcare-network-qoe`](https://github.com/think1stforever/healthcare-network-qoe) and `four_way_rules.py` (`INVENTORY_DRIFT`, `DISCONNECTED_STILL_BILLED`, `IDLE_CIRCUIT`, `SLA_MISMATCH`, and USAC RHC rules).
 
 
 ## 1. Executive Summary
@@ -15,7 +23,7 @@ The Service Order Form establishes expected state and contracted pricing. Carrie
 | Source | Primary Question | Trust Level | Role in Anomaly Detection |
 | --- | --- | --- | --- |
 | Service Order Form / Contract | What did we buy and approve? | Highest | Expected commercial and technical state |
-| Carrier Inventory Dump | What does the carrier believe is installed? | Medium | Deployed/provisioned state |
+| Carrier Inventory Dump | What does the carrier report as installed? | Medium | Deployed/provisioned state |
 | Carrier Invoice | What are we being charged for? | Lowest | Charged/billed state |
 | ServiceNow / CMDB / Contract Store Inventory | What do we believe we operate? | Medium/High | Enterprise inventory state |
 | Network Telemetry / Monitoring | Is the service active and useful? | Operational | Observed usage and health state |
@@ -331,7 +339,7 @@ The Document AI extraction output should conform to this canonical structure. Th
 
 | Extraction Target | Required? | Notes |
 | --- | --- | --- |
-| Provider | Yes | Normalize vendor aliases such as Apex Fiber Networks LLC, Apex Fiber, MetroWave Telecom. |
+| Provider | Yes | Normalize vendor aliases such as Regional Fiber Networks LLC, Regional Fiber, Metro Fiber Telecom. |
 | SO Number | Yes | Primary order identifier. |
 | Order Type | Yes | New, Change, Disconnect, Renewal, Amendment. |
 | Term Months | Yes | Used for expiration and term-violation anomalies. |
@@ -522,7 +530,7 @@ CREATE OR REPLACE TABLE CONTRACT_STORE.CORE.CONTRACT_STORE_TELEMETRY_OBSERVATION
 
 | Example User Question | Required Data |
 | --- | --- |
-| Show all Apex Fiber circuits billed above contract rates. | Order services + invoice charges + match table |
+| Show all fiber WAN circuits billed above contract rates. | Order services + invoice charges + match table |
 | Which disconnected services are still billing? | Inventory status + invoice charges |
 | Which circuits are active but have no telemetry? | Service instances + telemetry observations |
 | What is the annual savings opportunity by carrier? | Anomalies + invoice charges + contract pricing |

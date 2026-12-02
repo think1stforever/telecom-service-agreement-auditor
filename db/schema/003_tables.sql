@@ -64,10 +64,12 @@ CREATE TABLE IF NOT EXISTS SA_DOCUMENT (
     source_file_name   VARCHAR,
     raw_text           VARIANT,
     extraction_status  VARCHAR        NOT NULL DEFAULT 'pending',
-    validation_errors  VARIANT,
-    ingested_at        TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP(),
-    extracted_at       TIMESTAMP_TZ,
-    updated_at         TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP()
+    validation_errors     VARIANT,
+    document_hash         VARCHAR(64),
+    extraction_confidence FLOAT,
+    ingested_at           TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP(),
+    extracted_at          TIMESTAMP_TZ,
+    updated_at            TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP()
 );
 
 -- Service Order: the binding pricing contract for specific circuits.
@@ -111,9 +113,12 @@ CREATE TABLE IF NOT EXISTS SA_LOCATION (
     city           VARCHAR,
     state          VARCHAR,
     zip            VARCHAR,
-    floor          VARCHAR,
-    building_name  VARCHAR,
-    created_at     TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP()
+    floor                  VARCHAR,
+    building_name          VARCHAR,
+    normalized_address_key VARCHAR(512),
+    latitude               FLOAT,
+    longitude              FLOAT,
+    created_at             TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP()
 );
 
 -- Individual service line items within an SO.
@@ -136,6 +141,7 @@ CREATE TABLE IF NOT EXISTS SA_ORDER_SERVICE (
     ip_block               VARCHAR,
     source_page            INTEGER,
     confidence_scores      VARIANT,
+    extraction_confidence  FLOAT,
     location_a_id          VARCHAR        NOT NULL REFERENCES SA_LOCATION(location_id),
     location_z_id          VARCHAR        REFERENCES SA_LOCATION(location_id),
     created_at             TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP(),
@@ -166,6 +172,8 @@ CREATE TABLE IF NOT EXISTS SA_INVOICE_CHARGE (
     contracted_amount          NUMBER(12,4),
     delta_pct                  NUMBER(8,4),
     match_status               VARCHAR        NOT NULL DEFAULT 'unmatched',
+    match_confidence           FLOAT,
+    raw_record                 VARIANT,
     invoiced_bandwidth_mbps    NUMBER(12,2),
     contracted_bandwidth_mbps  NUMBER(12,2),
     ship_to_location           VARCHAR,
@@ -185,6 +193,7 @@ CREATE TABLE IF NOT EXISTS SA_SERVICE_INSTANCE (
     so_id             VARCHAR        REFERENCES SA_SERVICE_ORDER(so_id),
     service_id        VARCHAR        REFERENCES SA_ORDER_SERVICE(service_id),
     status            VARCHAR        NOT NULL DEFAULT 'active',
+    match_confidence  FLOAT,
     activated_date    DATE,
     deactivated_date  DATE,
     location_a_id     VARCHAR        REFERENCES SA_LOCATION(location_id),
@@ -226,8 +235,56 @@ CREATE TABLE IF NOT EXISTS ANOMALIES (
     delta_pct                   NUMBER(8,4),
     detection_method            VARCHAR        NOT NULL,
     cortex_reasoning            VARIANT,
+    prompt_version              VARCHAR(32),
+    prompt_hash                 VARCHAR(64),
+    model_id                    VARCHAR(64),
+    billing_direction           VARCHAR(16),
     status                      VARCHAR        NOT NULL DEFAULT 'open',
     event_hub_sequence_number   BIGINT,
     detected_at                 TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP(),
     updated_at                  TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP()
+);
+
+-- Configurable anomaly & governance thresholds (ADR-003).
+CREATE TABLE IF NOT EXISTS SA_RULE_CONFIG (
+    config_key    VARCHAR(128)   NOT NULL PRIMARY KEY,
+    config_value  VARCHAR(256)   NOT NULL,
+    value_type    VARCHAR(32)    NOT NULL,
+    description   VARCHAR(1000),
+    updated_at    TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP(),
+    updated_by    VARCHAR        DEFAULT CURRENT_USER()
+);
+
+-- Structured data quality quarantine & review exception log (ADR-001).
+CREATE TABLE IF NOT EXISTS DATA_QUALITY_EXCEPTION (
+    exception_id      VARCHAR        NOT NULL PRIMARY KEY DEFAULT UUID_STRING(),
+    source_table      VARCHAR(128)   NOT NULL,
+    source_record_id  VARCHAR(256)   NOT NULL,
+    rule_code         VARCHAR(64)    NOT NULL,
+    severity          VARCHAR(16)    NOT NULL,
+    field_name        VARCHAR(128),
+    message           VARCHAR(2000)  NOT NULL,
+    status            VARCHAR(32)    NOT NULL DEFAULT 'open',
+    owner             VARCHAR(128),
+    created_at        TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP(),
+    resolved_at       TIMESTAMP_TZ,
+    updated_at        TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP()
+);
+
+-- Observed network QoE & utilization summaries from healthcare-network-qoe (ADR-005).
+CREATE TABLE IF NOT EXISTS SA_TELEMETRY_OBSERVATION (
+    observation_id         VARCHAR        NOT NULL PRIMARY KEY DEFAULT UUID_STRING(),
+    circuit_id             VARCHAR(256)   NOT NULL,
+    normalized_circuit_id  VARCHAR(256)   NOT NULL,
+    site_code              VARCHAR(64),
+    window_start           TIMESTAMP_TZ   NOT NULL,
+    window_end             TIMESTAMP_TZ   NOT NULL,
+    avg_utilization_pct    NUMBER(6,2),
+    active_days_30d        INTEGER,
+    mean_qoe_score         NUMBER(5,2),
+    availability_pct       NUMBER(6,3),
+    last_seen_at           TIMESTAMP_TZ,
+    source_system          VARCHAR(64)    DEFAULT 'healthcare_network_qoe',
+    ingested_at            TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP(),
+    updated_at             TIMESTAMP_TZ   DEFAULT CURRENT_TIMESTAMP()
 );

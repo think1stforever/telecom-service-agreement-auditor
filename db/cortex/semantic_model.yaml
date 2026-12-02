@@ -1,0 +1,168 @@
+name: sa_contracts_semantic_model
+
+tables:
+  - name: CONTRACTS
+    base_table:
+      database: TELECOM_AUDIT_DB_DEV
+      schema: SERVICE_AGREEMENTS
+      table: CONTRACTS
+    dimensions:
+      - contract_id
+      - vendor_id
+      - msa_reference
+      - status
+    time_dimensions:
+      - effective_date
+      - expiry_date
+
+  - name: SA_DOCUMENT
+    base_table:
+      database: TELECOM_AUDIT_DB_DEV
+      schema: SERVICE_AGREEMENTS
+      table: SA_DOCUMENT
+    dimensions:
+      - document_id
+      - document_type
+      - provider
+      - customer
+      - extraction_status
+    time_dimensions:
+      - ingested_at
+      - extracted_at
+
+  - name: SA_SERVICE_ORDER
+    base_table:
+      database: TELECOM_AUDIT_DB_DEV
+      schema: SERVICE_AGREEMENTS
+      table: SA_SERVICE_ORDER
+    dimensions:
+      - so_id
+      - document_id
+      - contract_id
+      - provider
+      - customer
+      - order_type
+      - currency
+      - status
+      - validation_passed
+    time_dimensions:
+      - effective_date
+      - created_at
+
+  - name: SA_ORDER_SERVICE
+    base_table:
+      database: TELECOM_AUDIT_DB_DEV
+      schema: SERVICE_AGREEMENTS
+      table: SA_ORDER_SERVICE
+    dimensions:
+      - service_id
+      - so_id
+      - service_family
+      - product_type
+      - service_level
+    measures:
+      - name: bandwidth_mbps
+        expr: bandwidth_mbps
+      - name: total_mrc
+        expr: SUM(mrc)
+      - name: total_nrc
+        expr: SUM(nrc)
+
+  - name: SA_LOCATION
+    base_table:
+      database: TELECOM_AUDIT_DB_DEV
+      schema: SERVICE_AGREEMENTS
+      table: SA_LOCATION
+    dimensions:
+      - location_id
+      - raw_address
+      - city
+      - state
+      - zip
+
+  - name: SA_INVOICE_CHARGE
+    base_table:
+      database: TELECOM_AUDIT_DB_DEV
+      schema: SERVICE_AGREEMENTS
+      table: SA_INVOICE_CHARGE
+    dimensions:
+      - charge_id
+      - invoice_id
+      - so_id
+      - service_id
+      - circuit_id
+      - service_family
+      - product_type
+      - charge_type
+      - match_status
+    time_dimensions:
+      - billing_period_start
+      - billing_period_end
+      - created_at
+
+  - name: SA_SERVICE_INSTANCE
+    base_table:
+      database: TELECOM_AUDIT_DB_DEV
+      schema: SERVICE_AGREEMENTS
+      table: SA_SERVICE_INSTANCE
+    dimensions:
+      - instance_id
+      - circuit_id
+      - so_id
+      - service_id
+      - status
+    time_dimensions:
+      - activated_date
+      - deactivated_date
+
+  - name: INVOICES_REF
+    base_table:
+      database: TELECOM_AUDIT_DB_DEV
+      schema: SERVICE_AGREEMENTS
+      table: INVOICES_REF
+    dimensions:
+      - invoice_id
+      - vendor_id
+      - currency
+    time_dimensions:
+      - invoice_date
+      - period_start
+      - period_end
+      - ingested_at
+
+  - name: ANOMALIES
+    base_table:
+      database: TELECOM_AUDIT_DB_DEV
+      schema: SERVICE_AGREEMENTS
+      table: ANOMALIES
+    dimensions:
+      - anomaly_id
+      - invoice_id
+      - so_id
+      - contract_id
+      - charge_id
+      - service_instance_id
+      - anomaly_type
+      - severity
+      - detection_method
+      - status
+    time_dimensions:
+      - detected_at
+
+metrics:
+  - name: total_anomalies
+    expr: COUNT(anomaly_id)
+  - name: avg_delta_pct
+    expr: AVG(delta_pct)
+  - name: open_anomalies
+    expr: COUNT_IF(status = 'open')
+  - name: high_severity_anomalies
+    expr: COUNT_IF(severity = 'high')
+  - name: critical_anomalies
+    expr: COUNT_IF(severity = 'critical')
+  - name: phantom_billing_count
+    expr: COUNT_IF(anomaly_type = 'PHANTOM_BILLING')
+  - name: price_variance_count
+    expr: COUNT_IF(anomaly_type = 'PRICE_VARIANCE')
+  - name: unvalidated_service_orders
+    expr: COUNT_IF(validation_passed = FALSE)

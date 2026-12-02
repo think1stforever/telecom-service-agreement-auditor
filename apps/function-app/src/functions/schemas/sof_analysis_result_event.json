@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "required": ["tags", "document_id"],
+  "properties": {
+    "tags": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+    "document_id": { "type": "string", "minLength": 1 },
+    "vendor_name": { "type": ["string", "null"] },
+    "result_blob_url": { "type": ["string", "null"] },
+    "result_blob_path": { "type": ["string", "null"] }
+  },
+  "additionalProperties": true
+}
+

@@ -1,0 +1,1102 @@
+name: 1. Terraform Plans
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "infra/terraform/**/*.tf"
+      - "infra/terraform/**/*.tfvars"
+      - "infra/terraform/shared.tfvars"
+      - "infra/terraform/backend-config/**"
+      - ".github/workflows/terraform_plan.yml"
+
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: read
+  id-token: write
+
+env:
+  TERRAFORM_VERSION: 1.11.4
+  DEV_SUBSCRIPTION_ID: ${{ vars.AZURE_DEV_SUBSCRIPTION_ID }}
+  STAGE_SUBSCRIPTION_ID: ${{ vars.AZURE_STAGE_SUBSCRIPTION_ID }}
+  PROD_SUBSCRIPTION_ID: ${{ vars.AZURE_PROD_SUBSCRIPTION_ID }}
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  detect-environments:
+    name: Detect Changed Environments
+    runs-on: ubuntu-latest
+    outputs:
+      environments: ${{ steps.detect.outputs.environments }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed environments
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CHANGED_FILES=$(git diff --name-only origin/${{ github.base_ref }}...HEAD)
+          echo "Changed files:" && echo "$CHANGED_FILES"
+
+          ENVS='[]'
+
+          # Module / shared-tfvars / backend-config / workflow changes affect every environment.
+          if echo "$CHANGED_FILES" | grep -qE '^infra/terraform/modules/|^infra/terraform/shared\.tfvars$|^infra/terraform/backend-config/|^\.github/workflows/terraform_plan\.yml$'; then
+            ENVS='["dev","stage","prod"]'
+          else
+            if echo "$CHANGED_FILES" | grep -qE '^infra/terraform/environments/dev/'; then
+              ENVS=$(echo "$ENVS" | jq -c '. += ["dev"]')
+            fi
+            if echo "$CHANGED_FILES" | grep -qE '^infra/terraform/environments/stage/'; then
+              ENVS=$(echo "$ENVS" | jq -c '. += ["stage"]')
+            fi
+            if echo "$CHANGED_FILES" | grep -qE '^infra/terraform/environments/prod/'; then
+              ENVS=$(echo "$ENVS" | jq -c '. += ["prod"]')
+            fi
+          fi
+
+          echo "environments=$ENVS" >> "$GITHUB_OUTPUT"
+          echo "Detected environments: $ENVS"
+
+      - name: Detection summary
+        if: always()
+        shell: bash
+        run: |
+          ENVS='${{ steps.detect.outputs.environments }}'
+          {
+            echo "##  Terraform Change Detection"
+            echo ""
+            if [ "$ENVS" = "[]" ]; then
+              echo ">  No environment-specific Terraform changes detected. All env plan jobs will be skipped."
+            else
+              echo "**Environments to plan:** \`$ENVS\`"
+              echo ""
+              echo "$ENVS" | jq -r '.[]' | while read env; do
+                echo "- \`$env\`"
+              done
+              echo ""
+              echo ">  **All detected environments will plan and apply on merge.** Stage and prod apply jobs are gated by GitHub Environment approval rules."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================================
+  # DEV ENVIRONMENT
+  # ============================================================================
+
+  terraform-plan-dev:
+    name: 1. Dev - Terraform Plan
+    needs: detect-environments
+    if: contains(fromJSON(needs.detect-environments.outputs.environments), 'dev')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra/terraform/environments/dev
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.DEV_SUBSCRIPTION_ID }}
+
+      - name: Set ARM environment variables
+        run: |
+          echo "ARM_CLIENT_ID=${{ vars.AZURE_CLIENT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_SUBSCRIPTION_ID=${{ env.DEV_SUBSCRIPTION_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_TENANT_ID=${{ vars.AZURE_TENANT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_USE_OIDC=true" >> "$GITHUB_ENV"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform Init
+        run: terraform init -backend-config=../../backend-config/dev.backend.hcl
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -input=false -refresh=true -var-file=../../shared.tfvars -out=tfplan -no-color -lock-timeout=60s > plan_output.txt 2>&1
+          TF_EXIT=$?
+          set -e
+          if grep -q "Error acquiring the state lock" plan_output.txt 2>/dev/null; then
+            echo "::error::Terraform state is locked. A previous run may not have completed cleanly. Check the Azure backend for a stale lock and run 'terraform force-unlock <LOCK_ID>'."
+          fi
+          cat plan_output.txt
+          echo "exitcode=$TF_EXIT" >> "$GITHUB_OUTPUT"
+          exit $TF_EXIT
+
+      - name: Check for changes
+        if: always() && steps.plan.outcome != 'skipped'
+        id: check_changes
+        run: |
+          set +o pipefail
+          if [ ! -f plan_output.txt ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PLAN_OUTPUT=$(cat plan_output.txt)
+          ADD_COUNT=$(echo "$PLAN_OUTPUT" | grep -oE 'Plan: [0-9]+ to add' | grep -oE '[0-9]+' | head -1 || echo "0")
+          CHANGE_COUNT=$(echo "$PLAN_OUTPUT" | grep -oE '[0-9]+ to change' | grep -oE '[0-9]+' | head -1 || echo "0")
+          DESTROY_COUNT=$(echo "$PLAN_OUTPUT" | grep -oE '[0-9]+ to destroy' | grep -oE '[0-9]+' | head -1 || echo "0")
+          if [ "${ADD_COUNT:-0}" = "0" ] && [ "${CHANGE_COUNT:-0}" = "0" ] && [ "${DESTROY_COUNT:-0}" = "0" ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post plan to job summary
+        if: always()
+        env:
+          ENV_NAME: dev
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+        run: |
+          if [ ! -f plan_output.txt ]; then
+            {
+              echo "##  Terraform Plan - \`${ENV_NAME}\` Environment"
+              echo ""
+              echo "> No plan output was captured for this run."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          PLAN_OUTPUT=$(cat plan_output.txt)
+
+          EXECUTION_PLAN_START=$(echo "$PLAN_OUTPUT" | grep -n "Terraform used the selected providers to generate the following execution" | head -1 | cut -d: -f1 || true)
+          if [ -n "$EXECUTION_PLAN_START" ]; then
+            FILTERED_PLAN=$(tail -n +${EXECUTION_PLAN_START} plan_output.txt)
+          else
+            FILTERED_PLAN="$PLAN_OUTPUT"
+          fi
+
+          MAX_SUMMARY_LINES=400
+          TOTAL_LINES=$(printf '%s\n' "$FILTERED_PLAN" | wc -l)
+          if [ "$TOTAL_LINES" -gt "$MAX_SUMMARY_LINES" ]; then
+            DROPPED=$((TOTAL_LINES - MAX_SUMMARY_LINES))
+            FILTERED_PLAN_TAIL=$(printf '%s\n' "$FILTERED_PLAN" | tail -n "$MAX_SUMMARY_LINES")
+            FILTERED_PLAN=$(printf '... [truncated %d earlier lines  see workflow logs and tfplan artifact for full output] ...\n%s\n' "$DROPPED" "$FILTERED_PLAN_TAIL")
+          fi
+
+          ADD_COUNT=$(echo "$PLAN_OUTPUT" | grep -o 'Plan: [0-9]* to add' | grep -o '[0-9]*' | head -1 || echo "0")
+          CHANGE_COUNT=$(echo "$PLAN_OUTPUT" | grep -o '[0-9]* to change' | grep -o '[0-9]*' | head -1 || echo "0")
+          DESTROY_COUNT=$(echo "$PLAN_OUTPUT" | grep -o '[0-9]* to destroy' | grep -o '[0-9]*' | head -1 || echo "0")
+          TOTAL=$((ADD_COUNT + CHANGE_COUNT + DESTROY_COUNT))
+
+          if [ "$PLAN_OUTCOME" = "success" ]; then
+            STATUS_EMOJI="[OK]"; STATUS_TEXT="**SUCCESS**"
+          else
+            STATUS_EMOJI="[FAIL]"; STATUS_TEXT="**FAILED**"
+          fi
+
+          if [ "$PLAN_OUTCOME" != "success" ]; then
+            IMPACT=" **UNKNOWN**  Plan failed, review logs"
+          elif [ "$TOTAL" -eq 0 ]; then
+            IMPACT=" **NO CHANGES**"
+          elif [ "$DESTROY_COUNT" -gt 0 ]; then
+            IMPACT=" **HIGH IMPACT**  Resources will be destroyed"
+          elif [ "$TOTAL" -gt 10 ]; then
+            IMPACT=" **MEDIUM IMPACT**  Multiple changes"
+          else
+            IMPACT=" **LOW IMPACT**"
+          fi
+
+          {
+            echo "## ${STATUS_EMOJI} Terraform Plan - \`${ENV_NAME}\` Environment"
+            echo ""
+            echo "**Status:** ${STATUS_TEXT}"
+            echo "**Impact:** ${IMPACT}"
+            echo ""
+            echo "###  Changes Summary"
+            if [ "$TOTAL" -gt 0 ]; then
+              echo ""
+              echo '```diff'
+              echo "+ CREATE:  ${ADD_COUNT} resource(s)"
+              echo "~ MODIFY:  ${CHANGE_COUNT} resource(s)"
+              echo "- DESTROY: ${DESTROY_COUNT} resource(s)"
+              echo '```'
+              echo ""
+              echo "> **Total Impact:** ${TOTAL} resource(s) will be affected"
+            else
+              echo ""
+              echo '```'
+              echo " No changes detected  Infrastructure is up to date"
+              echo '```'
+            fi
+            echo ""
+            echo "<details><summary><b> View Terraform Execution Plan</b></summary>"
+            echo ""
+            echo '```terraform'
+            echo "$FILTERED_PLAN"
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "---"
+            echo ""
+            echo "<details><summary><b> Plan Metadata</b></summary>"
+            echo ""
+            echo "| Property | Value |"
+            echo "|----------|-------|"
+            echo "| **Environment** | \`${ENV_NAME}\` |"
+            echo "| **Triggered By** | @${{ github.actor }} |"
+            echo "| **Workflow** | \`${{ github.workflow }}\` |"
+            echo "| **Terraform Version** | \`${{ env.TERRAFORM_VERSION }}\` |"
+            echo "| **Commit SHA** | \`${{ github.sha }}\` |"
+            echo "| **Run ID** | [\`${{ github.run_id }}\`](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |"
+            echo ""
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment PR with Plan
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        if: always() && steps.plan.outcome != 'skipped'
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const env = 'dev';
+            const planOutcome = '${{ steps.plan.outcome }}';
+            const hasChanges = '${{ steps.check_changes.outputs.has_changes }}' === 'true';
+
+            let body = '';
+            const planPath = 'infra/terraform/environments/' + env + '/plan_output.txt';
+
+            if (!fs.existsSync(planPath)) {
+              body = `# Terraform Plan Report\n\n## Environment: \`${env}\`\n\n**Status:**  **FAILED**  no plan output generated.\n\n---\n\n<sub> This comment is automatically updated with the latest plan results</sub>`;
+            } else {
+              const planOutput = fs.readFileSync(planPath, 'utf8');
+              const executionStart = planOutput.indexOf('Terraform used the selected providers to generate the following execution');
+              const relevantPlan = executionStart !== -1 ? planOutput.substring(executionStart) : planOutput;
+
+              const addMatch = relevantPlan.match(/Plan: (\d+) to add/);
+              const changeMatch = relevantPlan.match(/(\d+) to change/);
+              const destroyMatch = relevantPlan.match(/(\d+) to destroy/);
+              const toAdd = addMatch ? addMatch[1] : '0';
+              const toChange = changeMatch ? changeMatch[1] : '0';
+              const toDestroy = destroyMatch ? destroyMatch[1] : '0';
+              const total = parseInt(toAdd) + parseInt(toChange) + parseInt(toDestroy);
+
+              const statusEmoji = planOutcome === 'success' ? '\u2705' : '\u274c';
+              const statusText = planOutcome === 'success' ? 'SUCCESS' : 'FAILED';
+
+              let impactBadge = ' **NO CHANGES**';
+              if (planOutcome !== 'success') {
+                impactBadge = ' **UNKNOWN**  Plan failed, review logs';
+              } else if (total > 0) {
+                if (parseInt(toDestroy) > 0) impactBadge = ' **HIGH IMPACT**  Resources will be destroyed';
+                else if (total > 10) impactBadge = ' **MEDIUM IMPACT**  Multiple changes';
+                else impactBadge = ' **LOW IMPACT**';
+              }
+
+              let changesSummary;
+              if (planOutcome !== 'success') {
+                changesSummary = `\n\`\`\`\n Plan failed  see execution plan below for details\n\`\`\``;
+              } else if (hasChanges) {
+                changesSummary = `\n\`\`\`diff\n+ CREATE:  ${toAdd} resource(s)\n~ MODIFY:  ${toChange} resource(s)\n- DESTROY: ${toDestroy} resource(s)\n\`\`\`\n\n> **Total Impact:** ${total} resource(s) will be affected`;
+              } else {
+                changesSummary = `\n\`\`\`\n No changes detected  Infrastructure is up to date\n\`\`\``;
+              }
+
+              const maxLen = 30000;
+              const truncatedPlan = relevantPlan.length > maxLen
+                ? relevantPlan.substring(0, maxLen) + '\n\n... (output truncated  see job logs for full plan)'
+                : relevantPlan;
+
+              body = [
+                `# Terraform Plan Report`,
+                ``,
+                `## Environment: \`${env}\``,
+                ``,
+                `**Status:** ${statusEmoji} **${statusText}**`,
+                `**Impact:** ${impactBadge}`,
+                ``,
+                `---`,
+                ``,
+                `##  Changes Summary`,
+                `${changesSummary}`,
+                ``,
+                `---`,
+                ``,
+                `<details><summary><b> Terraform Execution Plan</b></summary>`,
+                ``,
+                `\`\`\`terraform`,
+                truncatedPlan,
+                `\`\`\``,
+                ``,
+                `</details>`,
+                ``,
+                `---`,
+                ``,
+                `<details><summary><b> Plan Metadata</b></summary>`,
+                ``,
+                `| Property | Value |`,
+                `|----------|-------|`,
+                `| **Environment** | \`${env}\` |`,
+                `| **Triggered By** | @${{ github.actor }} |`,
+                `| **Workflow** | \`${{ github.workflow }}\` |`,
+                `| **Terraform Version** | \`${{ env.TERRAFORM_VERSION }}\` |`,
+                `| **Commit SHA** | \`${{ github.sha }}\` |`,
+                `| **Run ID** | [\`${{ github.run_id }}\`](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |`,
+                ``,
+                `</details>`,
+                ``,
+                `---`,
+                ``,
+                `<sub> This comment is automatically updated with the latest plan results</sub>`,
+              ].join('\n');
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const botComment = comments.find(c =>
+              c.user.type === 'Bot' &&
+              c.body.includes('Terraform Plan Report') &&
+              c.body.includes('Environment: `' + env + '`')
+            );
+
+            if (botComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: botComment.id,
+                body: body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: body,
+              });
+            }
+
+      - name: Upload plan artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always() && steps.plan.outcome != 'skipped' && steps.check_changes.outputs.has_changes == 'true'
+        with:
+          name: terraform-plan-dev-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            infra/terraform/environments/dev/tfplan
+            infra/terraform/environments/dev/plan_output.txt
+          retention-days: 30
+          if-no-files-found: warn
+
+  # ============================================================================
+  # STAGE ENVIRONMENT
+  # ============================================================================
+
+  terraform-plan-stage:
+    name: 2. Stage - Terraform Plan
+    needs: detect-environments
+    if: contains(fromJSON(needs.detect-environments.outputs.environments), 'stage')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra/terraform/environments/stage
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.STAGE_SUBSCRIPTION_ID }}
+
+      - name: Set ARM environment variables
+        run: |
+          echo "ARM_CLIENT_ID=${{ vars.AZURE_CLIENT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_SUBSCRIPTION_ID=${{ env.STAGE_SUBSCRIPTION_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_TENANT_ID=${{ vars.AZURE_TENANT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_USE_OIDC=true" >> "$GITHUB_ENV"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform Init
+        run: terraform init -backend-config=../../backend-config/stage.backend.hcl
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -input=false -refresh=true -var-file=../../shared.tfvars -out=tfplan -no-color -lock-timeout=60s > plan_output.txt 2>&1
+          TF_EXIT=$?
+          set -e
+          if grep -q "Error acquiring the state lock" plan_output.txt 2>/dev/null; then
+            echo "::error::Terraform state is locked. A previous run may not have completed cleanly. Check the Azure backend for a stale lock and run 'terraform force-unlock <LOCK_ID>'."
+          fi
+          cat plan_output.txt
+          echo "exitcode=$TF_EXIT" >> "$GITHUB_OUTPUT"
+          exit $TF_EXIT
+
+      - name: Check for changes
+        if: always() && steps.plan.outcome != 'skipped'
+        id: check_changes
+        run: |
+          set +o pipefail
+          if [ ! -f plan_output.txt ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PLAN_OUTPUT=$(cat plan_output.txt)
+          ADD_COUNT=$(echo "$PLAN_OUTPUT" | grep -oE 'Plan: [0-9]+ to add' | grep -oE '[0-9]+' | head -1 || echo "0")
+          CHANGE_COUNT=$(echo "$PLAN_OUTPUT" | grep -oE '[0-9]+ to change' | grep -oE '[0-9]+' | head -1 || echo "0")
+          DESTROY_COUNT=$(echo "$PLAN_OUTPUT" | grep -oE '[0-9]+ to destroy' | grep -oE '[0-9]+' | head -1 || echo "0")
+          if [ "${ADD_COUNT:-0}" = "0" ] && [ "${CHANGE_COUNT:-0}" = "0" ] && [ "${DESTROY_COUNT:-0}" = "0" ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post plan to job summary
+        if: always()
+        env:
+          ENV_NAME: stage
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+        run: |
+          if [ ! -f plan_output.txt ]; then
+            {
+              echo "##  Terraform Plan - \`${ENV_NAME}\` Environment"
+              echo ""
+              echo "> No plan output was captured for this run."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          PLAN_OUTPUT=$(cat plan_output.txt)
+
+          EXECUTION_PLAN_START=$(echo "$PLAN_OUTPUT" | grep -n "Terraform used the selected providers to generate the following execution" | head -1 | cut -d: -f1 || true)
+          if [ -n "$EXECUTION_PLAN_START" ]; then
+            FILTERED_PLAN=$(tail -n +${EXECUTION_PLAN_START} plan_output.txt)
+          else
+            FILTERED_PLAN="$PLAN_OUTPUT"
+          fi
+
+          MAX_SUMMARY_LINES=400
+          TOTAL_LINES=$(printf '%s\n' "$FILTERED_PLAN" | wc -l)
+          if [ "$TOTAL_LINES" -gt "$MAX_SUMMARY_LINES" ]; then
+            DROPPED=$((TOTAL_LINES - MAX_SUMMARY_LINES))
+            FILTERED_PLAN_TAIL=$(printf '%s\n' "$FILTERED_PLAN" | tail -n "$MAX_SUMMARY_LINES")
+            FILTERED_PLAN=$(printf '... [truncated %d earlier lines  see workflow logs and tfplan artifact for full output] ...\n%s\n' "$DROPPED" "$FILTERED_PLAN_TAIL")
+          fi
+
+          ADD_COUNT=$(echo "$PLAN_OUTPUT" | grep -o 'Plan: [0-9]* to add' | grep -o '[0-9]*' | head -1 || echo "0")
+          CHANGE_COUNT=$(echo "$PLAN_OUTPUT" | grep -o '[0-9]* to change' | grep -o '[0-9]*' | head -1 || echo "0")
+          DESTROY_COUNT=$(echo "$PLAN_OUTPUT" | grep -o '[0-9]* to destroy' | grep -o '[0-9]*' | head -1 || echo "0")
+          TOTAL=$((ADD_COUNT + CHANGE_COUNT + DESTROY_COUNT))
+
+          if [ "$PLAN_OUTCOME" = "success" ]; then
+            STATUS_EMOJI="[OK]"; STATUS_TEXT="**SUCCESS**"
+          else
+            STATUS_EMOJI="[FAIL]"; STATUS_TEXT="**FAILED**"
+          fi
+
+          if [ "$PLAN_OUTCOME" != "success" ]; then
+            IMPACT=" **UNKNOWN**  Plan failed, review logs"
+          elif [ "$TOTAL" -eq 0 ]; then
+            IMPACT=" **NO CHANGES**"
+          elif [ "$DESTROY_COUNT" -gt 0 ]; then
+            IMPACT=" **HIGH IMPACT**  Resources will be destroyed"
+          elif [ "$TOTAL" -gt 10 ]; then
+            IMPACT=" **MEDIUM IMPACT**  Multiple changes"
+          else
+            IMPACT=" **LOW IMPACT**"
+          fi
+
+          {
+            echo "## ${STATUS_EMOJI} Terraform Plan - \`${ENV_NAME}\` Environment"
+            echo ""
+            echo "**Status:** ${STATUS_TEXT}"
+            echo "**Impact:** ${IMPACT}"
+            echo ""
+            echo "###  Changes Summary"
+            if [ "$TOTAL" -gt 0 ]; then
+              echo ""
+              echo '```diff'
+              echo "+ CREATE:  ${ADD_COUNT} resource(s)"
+              echo "~ MODIFY:  ${CHANGE_COUNT} resource(s)"
+              echo "- DESTROY: ${DESTROY_COUNT} resource(s)"
+              echo '```'
+              echo ""
+              echo "> **Total Impact:** ${TOTAL} resource(s) will be affected"
+            else
+              echo ""
+              echo '```'
+              echo " No changes detected  Infrastructure is up to date"
+              echo '```'
+            fi
+            echo ""
+            echo "<details><summary><b> View Terraform Execution Plan</b></summary>"
+            echo ""
+            echo '```terraform'
+            echo "$FILTERED_PLAN"
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "---"
+            echo ""
+            echo "<details><summary><b> Plan Metadata</b></summary>"
+            echo ""
+            echo "| Property | Value |"
+            echo "|----------|-------|"
+            echo "| **Environment** | \`${ENV_NAME}\` |"
+            echo "| **Triggered By** | @${{ github.actor }} |"
+            echo "| **Workflow** | \`${{ github.workflow }}\` |"
+            echo "| **Terraform Version** | \`${{ env.TERRAFORM_VERSION }}\` |"
+            echo "| **Commit SHA** | \`${{ github.sha }}\` |"
+            echo "| **Run ID** | [\`${{ github.run_id }}\`](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |"
+            echo ""
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment PR with Plan
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        if: always() && steps.plan.outcome != 'skipped'
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const env = 'stage';
+            const planOutcome = '${{ steps.plan.outcome }}';
+            const hasChanges = '${{ steps.check_changes.outputs.has_changes }}' === 'true';
+
+            let body = '';
+            const planPath = 'infra/terraform/environments/' + env + '/plan_output.txt';
+
+            if (!fs.existsSync(planPath)) {
+              body = `# Terraform Plan Report\n\n## Environment: \`${env}\`\n\n**Status:**  **FAILED**  no plan output generated.\n\n---\n\n<sub> This comment is automatically updated with the latest plan results</sub>`;
+            } else {
+              const planOutput = fs.readFileSync(planPath, 'utf8');
+              const executionStart = planOutput.indexOf('Terraform used the selected providers to generate the following execution');
+              const relevantPlan = executionStart !== -1 ? planOutput.substring(executionStart) : planOutput;
+
+              const addMatch = relevantPlan.match(/Plan: (\d+) to add/);
+              const changeMatch = relevantPlan.match(/(\d+) to change/);
+              const destroyMatch = relevantPlan.match(/(\d+) to destroy/);
+              const toAdd = addMatch ? addMatch[1] : '0';
+              const toChange = changeMatch ? changeMatch[1] : '0';
+              const toDestroy = destroyMatch ? destroyMatch[1] : '0';
+              const total = parseInt(toAdd) + parseInt(toChange) + parseInt(toDestroy);
+
+              const statusEmoji = planOutcome === 'success' ? '\u2705' : '\u274c';
+              const statusText = planOutcome === 'success' ? 'SUCCESS' : 'FAILED';
+
+              let impactBadge = ' **NO CHANGES**';
+              if (planOutcome !== 'success') {
+                impactBadge = ' **UNKNOWN**  Plan failed, review logs';
+              } else if (total > 0) {
+                if (parseInt(toDestroy) > 0) impactBadge = ' **HIGH IMPACT**  Resources will be destroyed';
+                else if (total > 10) impactBadge = ' **MEDIUM IMPACT**  Multiple changes';
+                else impactBadge = ' **LOW IMPACT**';
+              }
+
+              let changesSummary;
+              if (planOutcome !== 'success') {
+                changesSummary = `\n\`\`\`\n Plan failed  see execution plan below for details\n\`\`\``;
+              } else if (hasChanges) {
+                changesSummary = `\n\`\`\`diff\n+ CREATE:  ${toAdd} resource(s)\n~ MODIFY:  ${toChange} resource(s)\n- DESTROY: ${toDestroy} resource(s)\n\`\`\`\n\n> **Total Impact:** ${total} resource(s) will be affected`;
+              } else {
+                changesSummary = `\n\`\`\`\n No changes detected  Infrastructure is up to date\n\`\`\``;
+              }
+
+              const maxLen = 30000;
+              const truncatedPlan = relevantPlan.length > maxLen
+                ? relevantPlan.substring(0, maxLen) + '\n\n... (output truncated  see job logs for full plan)'
+                : relevantPlan;
+
+              body = [
+                `# Terraform Plan Report`,
+                ``,
+                `## Environment: \`${env}\``,
+                ``,
+                `**Status:** ${statusEmoji} **${statusText}**`,
+                `**Impact:** ${impactBadge}`,
+                ``,
+                `---`,
+                ``,
+                `##  Changes Summary`,
+                `${changesSummary}`,
+                ``,
+                `---`,
+                ``,
+                `<details><summary><b> Terraform Execution Plan</b></summary>`,
+                ``,
+                `\`\`\`terraform`,
+                truncatedPlan,
+                `\`\`\``,
+                ``,
+                `</details>`,
+                ``,
+                `---`,
+                ``,
+                `<details><summary><b> Plan Metadata</b></summary>`,
+                ``,
+                `| Property | Value |`,
+                `|----------|-------|`,
+                `| **Environment** | \`${env}\` |`,
+                `| **Triggered By** | @${{ github.actor }} |`,
+                `| **Workflow** | \`${{ github.workflow }}\` |`,
+                `| **Terraform Version** | \`${{ env.TERRAFORM_VERSION }}\` |`,
+                `| **Commit SHA** | \`${{ github.sha }}\` |`,
+                `| **Run ID** | [\`${{ github.run_id }}\`](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |`,
+                ``,
+                `</details>`,
+                ``,
+                `---`,
+                ``,
+                `<sub> This comment is automatically updated with the latest plan results</sub>`,
+              ].join('\n');
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const botComment = comments.find(c =>
+              c.user.type === 'Bot' &&
+              c.body.includes('Terraform Plan Report') &&
+              c.body.includes('Environment: `' + env + '`')
+            );
+
+            if (botComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: botComment.id,
+                body: body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: body,
+              });
+            }
+
+      - name: Upload plan artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always() && steps.plan.outcome != 'skipped' && steps.check_changes.outputs.has_changes == 'true'
+        with:
+          name: terraform-plan-stage-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            infra/terraform/environments/stage/tfplan
+            infra/terraform/environments/stage/plan_output.txt
+          retention-days: 30
+          if-no-files-found: warn
+
+  # ============================================================================
+  # PROD ENVIRONMENT
+  # ============================================================================
+
+  terraform-plan-prod:
+    name: 3. Prod - Terraform Plan
+    needs: detect-environments
+    if: contains(fromJSON(needs.detect-environments.outputs.environments), 'prod')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra/terraform/environments/prod
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.PROD_SUBSCRIPTION_ID }}
+
+      - name: Set ARM environment variables
+        run: |
+          echo "ARM_CLIENT_ID=${{ vars.AZURE_CLIENT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_SUBSCRIPTION_ID=${{ env.PROD_SUBSCRIPTION_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_TENANT_ID=${{ vars.AZURE_TENANT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_USE_OIDC=true" >> "$GITHUB_ENV"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform Init
+        run: terraform init -backend-config=../../backend-config/prod.backend.hcl
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -input=false -refresh=true -var-file=../../shared.tfvars -out=tfplan -no-color -lock-timeout=60s > plan_output.txt 2>&1
+          TF_EXIT=$?
+          set -e
+          if grep -q "Error acquiring the state lock" plan_output.txt 2>/dev/null; then
+            echo "::error::Terraform state is locked. A previous run may not have completed cleanly. Check the Azure backend for a stale lock and run 'terraform force-unlock <LOCK_ID>'."
+          fi
+          cat plan_output.txt
+          echo "exitcode=$TF_EXIT" >> "$GITHUB_OUTPUT"
+          exit $TF_EXIT
+
+      - name: Check for changes
+        if: always() && steps.plan.outcome != 'skipped'
+        id: check_changes
+        run: |
+          set +o pipefail
+          if [ ! -f plan_output.txt ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PLAN_OUTPUT=$(cat plan_output.txt)
+          ADD_COUNT=$(echo "$PLAN_OUTPUT" | grep -oE 'Plan: [0-9]+ to add' | grep -oE '[0-9]+' | head -1 || echo "0")
+          CHANGE_COUNT=$(echo "$PLAN_OUTPUT" | grep -oE '[0-9]+ to change' | grep -oE '[0-9]+' | head -1 || echo "0")
+          DESTROY_COUNT=$(echo "$PLAN_OUTPUT" | grep -oE '[0-9]+ to destroy' | grep -oE '[0-9]+' | head -1 || echo "0")
+          if [ "${ADD_COUNT:-0}" = "0" ] && [ "${CHANGE_COUNT:-0}" = "0" ] && [ "${DESTROY_COUNT:-0}" = "0" ]; then
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post plan to job summary
+        if: always()
+        env:
+          ENV_NAME: prod
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+        run: |
+          if [ ! -f plan_output.txt ]; then
+            {
+              echo "##  Terraform Plan - \`${ENV_NAME}\` Environment"
+              echo ""
+              echo "> No plan output was captured for this run."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          PLAN_OUTPUT=$(cat plan_output.txt)
+
+          EXECUTION_PLAN_START=$(echo "$PLAN_OUTPUT" | grep -n "Terraform used the selected providers to generate the following execution" | head -1 | cut -d: -f1 || true)
+          if [ -n "$EXECUTION_PLAN_START" ]; then
+            FILTERED_PLAN=$(tail -n +${EXECUTION_PLAN_START} plan_output.txt)
+          else
+            FILTERED_PLAN="$PLAN_OUTPUT"
+          fi
+
+          MAX_SUMMARY_LINES=400
+          TOTAL_LINES=$(printf '%s\n' "$FILTERED_PLAN" | wc -l)
+          if [ "$TOTAL_LINES" -gt "$MAX_SUMMARY_LINES" ]; then
+            DROPPED=$((TOTAL_LINES - MAX_SUMMARY_LINES))
+            FILTERED_PLAN_TAIL=$(printf '%s\n' "$FILTERED_PLAN" | tail -n "$MAX_SUMMARY_LINES")
+            FILTERED_PLAN=$(printf '... [truncated %d earlier lines  see workflow logs and tfplan artifact for full output] ...\n%s\n' "$DROPPED" "$FILTERED_PLAN_TAIL")
+          fi
+
+          ADD_COUNT=$(echo "$PLAN_OUTPUT" | grep -o 'Plan: [0-9]* to add' | grep -o '[0-9]*' | head -1 || echo "0")
+          CHANGE_COUNT=$(echo "$PLAN_OUTPUT" | grep -o '[0-9]* to change' | grep -o '[0-9]*' | head -1 || echo "0")
+          DESTROY_COUNT=$(echo "$PLAN_OUTPUT" | grep -o '[0-9]* to destroy' | grep -o '[0-9]*' | head -1 || echo "0")
+          TOTAL=$((ADD_COUNT + CHANGE_COUNT + DESTROY_COUNT))
+
+          if [ "$PLAN_OUTCOME" = "success" ]; then
+            STATUS_EMOJI="[OK]"; STATUS_TEXT="**SUCCESS**"
+          else
+            STATUS_EMOJI="[FAIL]"; STATUS_TEXT="**FAILED**"
+          fi
+
+          if [ "$PLAN_OUTCOME" != "success" ]; then
+            IMPACT=" **UNKNOWN**  Plan failed, review logs"
+          elif [ "$TOTAL" -eq 0 ]; then
+            IMPACT=" **NO CHANGES**"
+          elif [ "$DESTROY_COUNT" -gt 0 ]; then
+            IMPACT=" **HIGH IMPACT**  Resources will be destroyed"
+          elif [ "$TOTAL" -gt 10 ]; then
+            IMPACT=" **MEDIUM IMPACT**  Multiple changes"
+          else
+            IMPACT=" **LOW IMPACT**"
+          fi
+
+          {
+            echo "## ${STATUS_EMOJI} Terraform Plan - \`${ENV_NAME}\` Environment"
+            echo ""
+            echo "**Status:** ${STATUS_TEXT}"
+            echo "**Impact:** ${IMPACT}"
+            echo ""
+            echo "###  Changes Summary"
+            if [ "$TOTAL" -gt 0 ]; then
+              echo ""
+              echo '```diff'
+              echo "+ CREATE:  ${ADD_COUNT} resource(s)"
+              echo "~ MODIFY:  ${CHANGE_COUNT} resource(s)"
+              echo "- DESTROY: ${DESTROY_COUNT} resource(s)"
+              echo '```'
+              echo ""
+              echo "> **Total Impact:** ${TOTAL} resource(s) will be affected"
+            else
+              echo ""
+              echo '```'
+              echo " No changes detected  Infrastructure is up to date"
+              echo '```'
+            fi
+            echo ""
+            echo "<details><summary><b> View Terraform Execution Plan</b></summary>"
+            echo ""
+            echo '```terraform'
+            echo "$FILTERED_PLAN"
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "---"
+            echo ""
+            echo "<details><summary><b> Plan Metadata</b></summary>"
+            echo ""
+            echo "| Property | Value |"
+            echo "|----------|-------|"
+            echo "| **Environment** | \`${ENV_NAME}\` |"
+            echo "| **Triggered By** | @${{ github.actor }} |"
+            echo "| **Workflow** | \`${{ github.workflow }}\` |"
+            echo "| **Terraform Version** | \`${{ env.TERRAFORM_VERSION }}\` |"
+            echo "| **Commit SHA** | \`${{ github.sha }}\` |"
+            echo "| **Run ID** | [\`${{ github.run_id }}\`](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |"
+            echo ""
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment PR with Plan
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        if: always() && steps.plan.outcome != 'skipped'
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const env = 'prod';
+            const planOutcome = '${{ steps.plan.outcome }}';
+            const hasChanges = '${{ steps.check_changes.outputs.has_changes }}' === 'true';
+
+            let body = '';
+            const planPath = 'infra/terraform/environments/' + env + '/plan_output.txt';
+
+            if (!fs.existsSync(planPath)) {
+              body = `# Terraform Plan Report\n\n## Environment: \`${env}\`\n\n**Status:**  **FAILED**  no plan output generated.\n\n---\n\n<sub> This comment is automatically updated with the latest plan results</sub>`;
+            } else {
+              const planOutput = fs.readFileSync(planPath, 'utf8');
+              const executionStart = planOutput.indexOf('Terraform used the selected providers to generate the following execution');
+              const relevantPlan = executionStart !== -1 ? planOutput.substring(executionStart) : planOutput;
+
+              const addMatch = relevantPlan.match(/Plan: (\d+) to add/);
+              const changeMatch = relevantPlan.match(/(\d+) to change/);
+              const destroyMatch = relevantPlan.match(/(\d+) to destroy/);
+              const toAdd = addMatch ? addMatch[1] : '0';
+              const toChange = changeMatch ? changeMatch[1] : '0';
+              const toDestroy = destroyMatch ? destroyMatch[1] : '0';
+              const total = parseInt(toAdd) + parseInt(toChange) + parseInt(toDestroy);
+
+              const statusEmoji = planOutcome === 'success' ? '\u2705' : '\u274c';
+              const statusText = planOutcome === 'success' ? 'SUCCESS' : 'FAILED';
+
+              let impactBadge = ' **NO CHANGES**';
+              if (planOutcome !== 'success') {
+                impactBadge = ' **UNKNOWN**  Plan failed, review logs';
+              } else if (total > 0) {
+                if (parseInt(toDestroy) > 0) impactBadge = ' **HIGH IMPACT**  Resources will be destroyed';
+                else if (total > 10) impactBadge = ' **MEDIUM IMPACT**  Multiple changes';
+                else impactBadge = ' **LOW IMPACT**';
+              }
+
+              let changesSummary;
+              if (planOutcome !== 'success') {
+                changesSummary = `\n\`\`\`\n Plan failed  see execution plan below for details\n\`\`\``;
+              } else if (hasChanges) {
+                changesSummary = `\n\`\`\`diff\n+ CREATE:  ${toAdd} resource(s)\n~ MODIFY:  ${toChange} resource(s)\n- DESTROY: ${toDestroy} resource(s)\n\`\`\`\n\n> **Total Impact:** ${total} resource(s) will be affected`;
+              } else {
+                changesSummary = `\n\`\`\`\n No changes detected  Infrastructure is up to date\n\`\`\``;
+              }
+
+              const maxLen = 30000;
+              const truncatedPlan = relevantPlan.length > maxLen
+                ? relevantPlan.substring(0, maxLen) + '\n\n... (output truncated  see job logs for full plan)'
+                : relevantPlan;
+
+              body = [
+                `# Terraform Plan Report`,
+                ``,
+                `## Environment: \`${env}\``,
+                ``,
+                `**Status:** ${statusEmoji} **${statusText}**`,
+                `**Impact:** ${impactBadge}`,
+                ``,
+                `---`,
+                ``,
+                `##  Changes Summary`,
+                `${changesSummary}`,
+                ``,
+                `---`,
+                ``,
+                `<details><summary><b> Terraform Execution Plan</b></summary>`,
+                ``,
+                `\`\`\`terraform`,
+                truncatedPlan,
+                `\`\`\``,
+                ``,
+                `</details>`,
+                ``,
+                `---`,
+                ``,
+                `<details><summary><b> Plan Metadata</b></summary>`,
+                ``,
+                `| Property | Value |`,
+                `|----------|-------|`,
+                `| **Environment** | \`${env}\` |`,
+                `| **Triggered By** | @${{ github.actor }} |`,
+                `| **Workflow** | \`${{ github.workflow }}\` |`,
+                `| **Terraform Version** | \`${{ env.TERRAFORM_VERSION }}\` |`,
+                `| **Commit SHA** | \`${{ github.sha }}\` |`,
+                `| **Run ID** | [\`${{ github.run_id }}\`](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) |`,
+                ``,
+                `</details>`,
+                ``,
+                `---`,
+                ``,
+                `<sub> This comment is automatically updated with the latest plan results</sub>`,
+              ].join('\n');
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+
+            const botComment = comments.find(c =>
+              c.user.type === 'Bot' &&
+              c.body.includes('Terraform Plan Report') &&
+              c.body.includes('Environment: `' + env + '`')
+            );
+
+            if (botComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: botComment.id,
+                body: body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: body,
+              });
+            }
+
+      - name: Upload plan artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always() && steps.plan.outcome != 'skipped' && steps.check_changes.outputs.has_changes == 'true'
+        with:
+          name: terraform-plan-prod-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            infra/terraform/environments/prod/tfplan
+            infra/terraform/environments/prod/plan_output.txt
+          retention-days: 30
+          if-no-files-found: warn
+
+  terraform-plan-status:
+    name: Terraform Plan Status Check
+    runs-on: ubuntu-latest
+    needs:
+      - detect-environments
+      - terraform-plan-dev
+      - terraform-plan-stage
+      - terraform-plan-prod
+    if: always()
+    steps:
+      - name: Check plan results
+        run: |
+          DEV_RESULT="${{ needs.terraform-plan-dev.result }}"
+          STAGE_RESULT="${{ needs.terraform-plan-stage.result }}"
+          PROD_RESULT="${{ needs.terraform-plan-prod.result }}"
+
+          failed=0
+          for r in "$DEV_RESULT" "$STAGE_RESULT" "$PROD_RESULT"; do
+            if [ "$r" != "success" ] && [ "$r" != "skipped" ]; then
+              failed=1
+            fi
+          done
+
+          if [ "$failed" -eq 0 ]; then
+            echo " All Terraform plans completed successfully (or were skipped because the env had no changes)"
+            exit 0
+          else
+            echo " One or more Terraform plans failed or were cancelled"
+            exit 1
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "##  Terraform Plan Status Check"
+            echo ""
+            echo "| Job | Status |"
+            echo "|-----|--------|"
+            echo "| **Detect Environments** | ${{ needs.detect-environments.result }} |"
+            echo "| **Dev Plan** | ${{ needs.terraform-plan-dev.result }} |"
+            echo "| **Stage Plan** | ${{ needs.terraform-plan-stage.result }} |"
+            echo "| **Prod Plan** | ${{ needs.terraform-plan-prod.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"

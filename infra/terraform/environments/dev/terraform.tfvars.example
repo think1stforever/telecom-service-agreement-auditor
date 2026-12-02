@@ -1,0 +1,49 @@
+subscription_id = "00000000-0000-0000-0000-000000000000"
+tenant_id       = "00000000-0000-0000-0000-000000000000"
+location        = "westus2"
+
+resource_group_name = "<telecom-audit-rg-dev>"
+
+# App Service Environment Configuration
+ase_subscription_id     = "00000000-0000-0000-0000-000000000000"
+ase_resource_group_name = "<ase-rg>"
+ase_name                = "<ase-name>"
+app_service_plan_sku    = "I1v2"
+
+# Core Service Resources
+key_vault_name                    = "<key-vault-dev>"
+key_vault_resource_group_name     = "<shared-rg-dev>"
+eventhub_namespace_name           = "<eventhub-namespace-dev>"
+storage_account_name              = "<function-storage-account-dev>"
+eh_storage_account_name           = "<eh-checkpoint-storage-account-dev>"
+function_app_name                 = "<function-app-dev>"
+cosmosdb_account_name             = "<cosmos-account-dev>"
+notification_service_principal_id = ""
+
+user_assigned_identity_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/<identity-rg>/providers/Microsoft.ManagedIdentity/userAssignedIdentities/<managed-identity>"
+
+# VNet / Subnet for private endpoints
+vnet_name                = "<vnet-name>"
+vnet_resource_group_name = "<vnet-rg>"
+subnet_name              = "<private-endpoints-subnet>"
+
+# Snowflake Connection
+snowflake_account   = "<orgname>-<account>"
+snowflake_host      = "<orgname>-<account>.west-us-2.azure.snowflakecomputing.com"
+snowflake_database  = "TELECOM_AUDIT_DB_DEV"
+snowflake_schema    = "SERVICE_AGREEMENTS"
+snowflake_role      = "TELECOM_AUDIT_DEV_ETL_ROLE"
+snowflake_warehouse = "TELECOM_AUDIT_WH_M"
+
+tags = {
+  appFamily     = "Network Operations"
+  applicationCI = "<cmdb-ci>"
+  applicationID = "APP-TELECOM-AUDIT"
+  supportGroup  = "Network Software Engineering"
+}
+
+# Shared APIM & Auth Configuration
+apim_resource_group_name = "<apim-rg-dev>"
+project_name             = "telecom-audit"
+enterprise_application   = "00000000-0000-0000-0000-000000000000"
+service_base_url         = "https://<function-app-dev>.<ase-domain>/api"

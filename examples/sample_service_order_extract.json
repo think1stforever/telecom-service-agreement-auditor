@@ -1,0 +1,42 @@
+{
+ "document": {
+   "document_id": "hash or guid",
+   "document_type": "service_order_form",
+   "provider": "Apex Fiber Networks LLC",
+   "customer": "Meridian Health System",
+   "so_number": "2025-10001",
+   "order_type": "New",
+   "effective_date": "2022-10-04",
+   "term_months": 60,
+   "source_file_name": "apexfiber service order form.pdf"
+ },
+ "order_summary": {
+   "ethernet_nrc": 250000.00,
+   "ethernet_mrc": 12500.00,
+   "internet_nrc": 0.00,
+   "internet_mrc": 15000.00,
+   "total_nrc": 250000.00,
+   "total_mrc": 27500.00
+ },
+ "services": [
+   {
+     "service_sequence": 1,
+     "service_family": "Ethernet",
+     "product_type": "Ethernet Virtual Private Line (EVPL) - Node",
+     "bandwidth_mbps": 5000,
+     "mrc": 1325.00,
+     "nrc": 85000.00,
+     "service_level": "99.999%",
+     "install_lead_time_days": 180,
+     "location_a": {
+       "raw_address": "101 E Medical Plaza Dr, 1st Floor, Riverdale, CA 90210"
+     },
+     "location_z": {
+       "raw_address": "300 W Carrier Exchange St, 6th Floor, Bayview, CA 90217"
+     },
+     "handoff_a": "10 GigE",
+     "handoff_z": "1000LX SM",
+     "source_page": 1
+   }
+ ]
+}

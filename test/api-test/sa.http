@@ -1,0 +1,99 @@
+### 1. Health -- open route, no token needed. Expect 200.
+GET {{baseUrl}}/sa/v1/sa_func_main/health
+
+### 2. Query anomalies -- NO token. Expect 401 JSON from APIM ("JWT not present.").
+GET {{baseUrl}}/sa/v1/sa_func_main/anomalies
+
+### 3. Query anomalies -- WITH token. Expect 200 (or business 4xx, not 401).
+# On first run GoLand opens a browser to sign in; it injects the bearer token automatically.
+GET {{baseUrl}}/sa/v1/sa_func_main/anomalies
+Authorization: Bearer {{$auth.token("telecom_audit")}}
+
+
+### 4. Ingest service order -- STRUCTURED JSON (not a PDF). WITH token. Expect 201.
+# PDFs go through the sa_sub_ingest_contract BLOB trigger, not this HTTP route.
+# total_mrc is required and ethernet_mrc + internet_mrc must equal total_mrc (else 422).
+# Empty services list -> services_created=0.
+POST {{baseUrl}}/sa/v1/sa_sub_ingest_service_order
+Authorization: Bearer {{$auth.token("telecom_audit")}}
+Content-Type: application/json
+
+{
+  "so_id": "TEST-001",
+  "contract_id": "MSA-TEST-001",
+  "provider": "TEST_PROVIDER",
+  "customer": "TEST_CUSTOMER",
+  "order_type": "New",
+  "term_months": 36,
+  "currency": "USD",
+  "status": "active",
+  "ethernet_mrc": 100.00,
+  "internet_mrc": 50.00,
+  "total_mrc": 150.00,
+  "ethernet_nrc": 0,
+  "internet_nrc": 0,
+  "total_nrc": 0,
+  "services": []
+}
+
+### 5. Trigger analysis (detect invoice anomalies) -- WITH token. Expect 200/202 (not 401).
+POST {{baseUrl}}/sa/v1/sa_sub_trigger_analysis
+Authorization: Bearer {{$auth.token("telecom_audit")}}
+Content-Type: application/json
+
+{}
+
+### 6. Apex Fiber SO via HTTP. Expect 201, services_created=1.
+# Null numeric fields are coerced to 0 by the handler.
+POST {{baseUrl}}/sa/v1/sa_sub_ingest_service_order
+Authorization: Bearer {{$auth.token("telecom_audit")}}
+Content-Type: application/json
+
+{
+  "so_id": "2025-10003",
+  "provider": "Apex Fiber Networks LLC",
+  "customer": "Meridian Health System",
+  "order_type": "New",
+  "effective_date": "2022-08-30",
+  "term_months": 60,
+  "ethernet_mrc": 0,
+  "ethernet_nrc": 0,
+  "internet_mrc": 800,
+  "internet_nrc": 0,
+  "total_mrc": 800,
+  "total_nrc": 0,
+  "currency": "USD",
+  "services": [
+    {
+      "service_family": "Internet",
+      "product_type": "Dedicated Internet Access",
+      "bandwidth_mbps": 100,
+      "mrc": 800,
+      "nrc": 0,
+      "service_level": "IP",
+      "handoff_a": "1000T - Copper",
+      "handoff_z": null,
+      "ip_block": "/30",
+      "location_a": {
+        "raw_address": "26700 Ridgeway Pkwy, 1st Floor, Valleybrook, CA 90610",
+        "street": "26700 Ridgeway Pkwy",
+        "city": "Valleybrook",
+        "state": "CA",
+        "zip": "90610",
+        "floor": "1st Floor",
+        "building_name": null
+      },
+      "location_z": null
+    }
+  ]
+}
+
+### 7. Upload SOF PDF via the function -- server builds incoming/pdf/{vendor}/{file}.pdf. Expect 201.
+# Set the pdf_path variable in http-client.env.json or http-client.private.env.json
+POST {{baseUrl}}/sa/v1/sa_sub_upload_orderform?vendor_name=apex-fiber&file_name=2_10001_Apex_Fiber_SOF_Order_2025-10001_20250101_DIA_1001.pdf
+Authorization: Bearer {{$auth.token("telecom_audit")}}
+Content-Type: application/pdf
+
+< {{pdf_path}}
+
+

@@ -1,0 +1,139 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "so_id",
+    "provider",
+    "customer",
+    "order_type",
+    "effective_date",
+    "term_months",
+    "ethernet_mrc",
+    "ethernet_nrc",
+    "internet_mrc",
+    "internet_nrc",
+    "total_mrc",
+    "total_nrc",
+    "currency",
+    "services",
+    "canonical_service_orders",
+    "warnings"
+  ],
+  "properties": {
+    "so_id": { "type": ["string", "null"] },
+    "provider": { "type": ["string", "null"] },
+    "customer": { "type": ["string", "null"] },
+    "order_type": { "type": ["string", "null"] },
+    "effective_date": { "type": ["string", "null"] },
+    "term_months": { "type": ["integer", "null"] },
+    "ethernet_mrc": { "type": ["number", "null"] },
+    "ethernet_nrc": { "type": ["number", "null"] },
+    "internet_mrc": { "type": ["number", "null"] },
+    "internet_nrc": { "type": ["number", "null"] },
+    "total_mrc": { "type": ["number", "null"] },
+    "total_nrc": { "type": ["number", "null"] },
+    "currency": { "type": ["string", "null"] },
+    "services": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "service_family",
+          "product_type",
+          "bandwidth_mbps",
+          "mrc",
+          "nrc",
+          "service_level",
+          "handoff_a",
+          "handoff_z",
+          "ip_block",
+          "location_a",
+          "location_z"
+        ],
+        "properties": {
+          "service_family": { "type": ["string", "null"] },
+          "product_type": { "type": ["string", "null"] },
+          "bandwidth_mbps": { "type": ["number", "null"] },
+          "mrc": { "type": ["number", "null"] },
+          "nrc": { "type": ["number", "null"] },
+          "service_level": { "type": ["string", "null"] },
+          "handoff_a": { "type": ["string", "null"] },
+          "handoff_z": { "type": ["string", "null"] },
+          "ip_block": { "type": ["string", "null"] },
+          "location_a": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": [
+              "raw_address",
+              "street",
+              "city",
+              "state",
+              "zip",
+              "floor",
+              "building_name"
+            ],
+            "properties": {
+              "raw_address": { "type": ["string", "null"] },
+              "street": { "type": ["string", "null"] },
+              "city": { "type": ["string", "null"] },
+              "state": { "type": ["string", "null"] },
+              "zip": { "type": ["string", "null"] },
+              "floor": { "type": ["string", "null"] },
+              "building_name": { "type": ["string", "null"] }
+            }
+          },
+          "location_z": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": [
+              "raw_address",
+              "street",
+              "city",
+              "state",
+              "zip",
+              "floor",
+              "building_name"
+            ],
+            "properties": {
+              "raw_address": { "type": ["string", "null"] },
+              "street": { "type": ["string", "null"] },
+              "city": { "type": ["string", "null"] },
+              "state": { "type": ["string", "null"] },
+              "zip": { "type": ["string", "null"] },
+              "floor": { "type": ["string", "null"] },
+              "building_name": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "canonical_service_orders": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "circuit_id",
+          "negotiated_price",
+          "service_type",
+          "address",
+          "vendor_name",
+          "effective_date"
+        ],
+        "properties": {
+          "circuit_id": { "type": "string" },
+          "negotiated_price": { "type": "number" },
+          "service_type": { "type": "string" },
+          "address": { "type": "string" },
+          "vendor_name": { "type": "string" },
+          "effective_date": { "type": "string" }
+        }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

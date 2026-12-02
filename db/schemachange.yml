@@ -1,0 +1,34 @@
+# schemachange configuration
+# https://github.com/Snowflake-Labs/schemachange
+#
+# Runs versioned SQL migrations from db/migrations/ against the target Snowflake
+# environment. The change history is tracked in a SCHEMACHANGE_HISTORY table so each
+# migration runs exactly once (V-prefix) or whenever its content changes (R-prefix).
+#
+# Environment-specific values are injected via --vars at runtime (see the GitHub
+# Actions workflow deploy_snowflake_schema.yml).
+#
+# Local usage (run from the repo root):
+#   pip install -r db/requirements.txt
+#   cd db
+#   export SNOWFLAKE_PRIVATE_KEY_PATH=/path/to/key.pem  # must be set before schemachange runs (v3.6 reads key via env var)
+#   schemachange deploy \
+#     --config-folder . \
+#     --snowflake-account <orgname>-<account>.west-us-2.azure \
+#     --snowflake-user <user> \
+#     --snowflake-database TELECOM_AUDIT_DB_DEV \
+#     --snowflake-schema SERVICE_AGREEMENTS \
+#     --snowflake-warehouse TELECOM_AUDIT_WH_S \
+#     --snowflake-role TELECOM_AUDIT_DEV_ADMIN_ROLE \
+#     --vars '{"database":"TELECOM_AUDIT_DB_DEV","schema":"SERVICE_AGREEMENTS","vendor_inventory_schema":"VENDOR_INVENTORY","invoice_extract_schema":"INVOICE_EXTRACT_SCHEMA"}'
+
+root-folder: migrations
+modules-folder: null
+snowflake-account: "<orgname>-<account>.west-us-2.azure"
+change-history-table: "TELECOM_AUDIT_DB_DEV.SERVICE_AGREEMENTS.SCHEMACHANGE_HISTORY"  # dev local default; CI overrides via --change-history-table per-env
+create-change-history-table: true
+autocommit: true
+verbose: false
+dry-run: false
+query-tag: "schemachange"
+

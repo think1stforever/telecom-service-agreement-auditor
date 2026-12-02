@@ -1,0 +1,17 @@
+[flake8]
+max-line-length = 120
+exclude =
+    .git,
+    __pycache__,
+    .venv,
+    venv,
+    build,
+    dist
+per-file-ignores =
+    snowpark/procedures/*.py:F401
+    snowpark/tests/*.py:E402
+    tests/*.py:E402
+extend-ignore =
+    E203,
+    W503
+

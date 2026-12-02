@@ -1,0 +1,9 @@
+# Hardened runtime dependencies for the env-reset admin tooling (env-reset tooling).
+# Kept separate from db/requirements.txt because schemachange pins
+# snowflake-connector-python<4.0, which conflicts with the CVE-2026-15925
+# remediation (>=4.7.1). This tooling does not use schemachange or snowpark,
+# so it installs the patched connector cleanly.
+snowflake-connector-python==4.7.1
+azure-cosmos==4.9.0
+azure-identity==1.19.0
+azure-storage-blob==12.19.1

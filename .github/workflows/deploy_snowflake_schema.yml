@@ -1,0 +1,573 @@
+name: 4. Snowflake Schema
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "db/migrations/**"
+      - "db/schemachange.yml"
+      - "db/environments/**/_trigger"
+      - ".github/workflows/deploy_snowflake_schema.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "db/migrations/**"
+      - "db/schemachange.yml"
+      - "db/environments/**/_trigger"
+      - ".github/workflows/deploy_snowflake_schema.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to apply schema to
+        required: true
+        type: choice
+        options:
+          - dev
+          - stage
+          - prod
+  workflow_call:
+    inputs:
+      environment:
+        description: Environment to apply schema to
+        required: true
+        type: string
+      plan_only:
+        description: Run dry-run only (skip apply)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  SNOWFLAKE_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
+
+jobs:
+  detect-environments:
+    name: Determine Target Environments
+    runs-on: ubuntu-latest
+    outputs:
+      environments: ${{ steps.detect.outputs.environments }}
+      should_run: ${{ steps.detect.outputs.should_run }}
+      plan_only: ${{ steps.detect.outputs.plan_only }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          fetch-depth: 0
+      - name: Detect environments
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.environment }}" ]; then
+            case "${{ inputs.environment }}" in
+              dev)   ENVS='["dev"]'   ;;
+              stage) ENVS='["stage"]' ;;
+              prod)  ENVS='["prod"]'  ;;
+              *)     echo "::error::Invalid environment" && exit 1 ;;
+            esac
+          else
+            # Build env list from changed files using git diff.
+            # For push events use event.before..sha to capture ALL commits in the push,
+            # not just the last one (HEAD~1..HEAD would miss earlier commits in a multi-commit push).
+            # Fall back to HEAD~1 for pull_request events and new-branch pushes (before == 0000...).
+            BEFORE="${{ github.event.before }}"
+            if [ "${{ github.event_name }}" = "push" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+              CHANGED=$(git diff --name-only "$BEFORE" HEAD 2>/dev/null || echo "")
+            elif [ "${{ github.event_name }}" = "pull_request" ]; then
+              CHANGED=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" 2>/dev/null || echo "")
+            else
+              CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "")
+            fi
+
+            ENVS_LIST=""
+
+            # db/migrations/** or schemachange.yml changes always target dev
+            if echo "$CHANGED" | grep -qE '^db/(migrations/|schemachange\.yml)'; then
+              ENVS_LIST="dev"
+            fi
+
+            # Per-env _trigger files target their specific environment
+            for ENV in dev stage prod; do
+              if echo "$CHANGED" | grep -q "^db/environments/${ENV}/_trigger"; then
+                if [ -z "$ENVS_LIST" ]; then
+                  ENVS_LIST="$ENV"
+                elif ! echo ",$ENVS_LIST," | grep -q ",$ENV,"; then
+                  ENVS_LIST="$ENVS_LIST,$ENV"
+                fi
+              fi
+            done
+
+            if [ -z "$ENVS_LIST" ]; then
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              echo "environments=[]"  >> "$GITHUB_OUTPUT"
+              echo "plan_only=false"  >> "$GITHUB_OUTPUT"
+              echo "No target environments detected -- skipping."
+              exit 0
+            fi
+
+            ENVS=$(python3 -c "import sys,json; print(json.dumps(sys.stdin.read().strip().split(',')))" <<< "$ENVS_LIST")
+          fi
+          echo "environments=$ENVS" >> "$GITHUB_OUTPUT"
+          echo "should_run=true"    >> "$GITHUB_OUTPUT"
+          # PRs only run the plan (dry-run) -- apply is gated to push/dispatch/call
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "plan_only=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ inputs.environment }}" ] && [ "${{ inputs.plan_only }}" = "true" ]; then
+            echo "plan_only=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "plan_only=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Target environments: $ENVS"
+
+  # ============================================================================
+  # PLAN -- runs freely (no concurrency lock), posts step summary
+  # ============================================================================
+  snowflake-plan:
+    name: ${{ matrix.env }} -- Snowflake Schema Plan
+    needs: detect-environments
+    if: >-
+      needs.detect-environments.outputs.should_run == 'true' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env: ${{ fromJSON(needs.detect-environments.outputs.environments) }}
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+
+      - name: Install schemachange
+        run: pip install -r db/requirements.txt
+
+      - name: Resolve environment config
+        id: env-config
+        shell: bash
+        run: |
+          case "${{ matrix.env }}" in
+            dev)
+              echo "sf_database=TELECOM_AUDIT_DB_DEV"             >> "$GITHUB_OUTPUT"
+              echo "sf_role=TELECOM_AUDIT_DEV_ADMIN_ROLE"            >> "$GITHUB_OUTPUT"
+              echo "sf_warehouse=TELECOM_AUDIT_WH_S"                   >> "$GITHUB_OUTPUT"
+              echo "etl_role=TELECOM_AUDIT_DEV_ETL_ROLE"        >> "$GITHUB_OUTPUT"
+              echo "ddl_role=TELECOM_AUDIT_DEV_ADMIN_ROLE"           >> "$GITHUB_OUTPUT"
+              ;;
+            stage)
+              echo "sf_database=TELECOM_AUDIT_DB_STAGE"          >> "$GITHUB_OUTPUT"
+              echo "sf_role=TELECOM_AUDIT_STAGE_ADMIN_ROLE"        >> "$GITHUB_OUTPUT"
+              echo "sf_warehouse=TELECOM_AUDIT_WH_S"                   >> "$GITHUB_OUTPUT"
+              echo "etl_role=TELECOM_AUDIT_STAGE_ETL_ROLE"    >> "$GITHUB_OUTPUT"
+              echo "ddl_role=TELECOM_AUDIT_STAGE_ADMIN_ROLE"       >> "$GITHUB_OUTPUT"
+              ;;
+            prod)
+              echo "sf_database=TELECOM_AUDIT_DB_PROD"             >> "$GITHUB_OUTPUT"
+              echo "sf_role=TELECOM_AUDIT_PROD_ADMIN_ROLE"           >> "$GITHUB_OUTPUT"
+              echo "sf_warehouse=TELECOM_AUDIT_WH_S"                   >> "$GITHUB_OUTPUT"
+              echo "etl_role=TELECOM_AUDIT_PROD_ETL_ROLE"       >> "$GITHUB_OUTPUT"
+              echo "ddl_role=TELECOM_AUDIT_PROD_ADMIN_ROLE"          >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Write Snowflake private key
+        shell: bash
+        env:
+          SF_PKEY: ${{ matrix.env == 'prod' && secrets.SNOWFLAKE_DDL_PKEY_PROD || secrets.SNOWFLAKE_DDL_PKEY_NONPROD }}
+        run: |
+          export SF_PKEY
+          python3 - <<'PYEOF' > /tmp/sf_pkey.pem
+          import re, os
+          raw = os.environ["SF_PKEY"].strip()
+          m_b = re.search(r"-----BEGIN [^-]+-----", raw)
+          m_e = re.search(r"-----END [^-]+-----", raw)
+          if m_b and m_e:
+              b, e = m_b.group(0), m_e.group(0)
+              body = re.sub(r"\s+", "", raw[raw.find(b)+len(b):raw.rfind(e)])
+              print(b)
+              for i in range(0, len(body), 64):
+                  print(body[i:i+64])
+              print(e)
+          else:
+              print(raw)
+          PYEOF
+          chmod 600 /tmp/sf_pkey.pem
+          unset SF_PKEY
+
+      - name: Snowflake Schema Plan (dry-run)
+        id: plan
+        working-directory: db
+        shell: bash
+        env:
+          SF_DATABASE: ${{ steps.env-config.outputs.sf_database }}
+          SF_ROLE:     ${{ steps.env-config.outputs.sf_role }}
+          SF_WH:       ${{ steps.env-config.outputs.sf_warehouse }}
+          ETL_ROLE:    ${{ steps.env-config.outputs.etl_role }}
+          DDL_ROLE:    ${{ steps.env-config.outputs.ddl_role }}
+          SF_USER:     ${{ matrix.env == 'prod' && secrets.SNOWFLAKE_DDL_USERNAME_PROD || secrets.SNOWFLAKE_DDL_USERNAME_NONPROD }}
+          SNOWFLAKE_PRIVATE_KEY_PATH: /tmp/sf_pkey.pem
+        run: |
+          VARS=$(jq -n \
+            --arg db  "$SF_DATABASE" \
+            --arg sc  "SERVICE_AGREEMENTS" \
+            --arg vi  "VENDOR_INVENTORY" \
+            --arg ie  "INVOICE_EXTRACT_SCHEMA" \
+            --arg er  "$ETL_ROLE" \
+            --arg dr  "$DDL_ROLE" \
+            '{"database":$db,"schema":$sc,"vendor_inventory_schema":$vi,"invoice_extract_schema":$ie,"etl_role":$er,"ddl_role":$dr}')
+
+          schemachange deploy \
+            --config-folder . \
+            --snowflake-account "${{ env.SNOWFLAKE_ACCOUNT }}" \
+            --snowflake-user    "$SF_USER" \
+            --snowflake-database "$SF_DATABASE" \
+            --snowflake-schema   "SERVICE_AGREEMENTS" \
+            --snowflake-warehouse "$SF_WH" \
+            --snowflake-role      "$SF_ROLE" \
+            --change-history-table "$SF_DATABASE.SERVICE_AGREEMENTS.SCHEMACHANGE_HISTORY" \
+            --vars "$VARS" \
+            --dry-run \
+            --verbose 2>&1 | tee /tmp/plan_output.txt
+          pipefail_exit=${PIPESTATUS[0]}
+
+          PENDING=$(grep -c "Applying change script\|Would apply\|script.*pending" /tmp/plan_output.txt || true)
+          if [ "$PENDING" -eq 0 ]; then
+            echo "::notice::No pending migrations for ${{ matrix.env }} -- apply will be skipped."
+          fi
+
+          exit $pipefail_exit
+
+      - name: Post plan summary
+        if: always()
+        shell: bash
+        env:
+          ENV_NAME:     ${{ matrix.env }}
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+        run: |
+          PLAN_OUTPUT=$(cat /tmp/plan_output.txt 2>/dev/null || echo "No plan output captured")
+          PENDING=$(echo "$PLAN_OUTPUT" | grep -c "Applying change script\|Would apply\|script.*pending" || true)
+          NO_CHANGES=$(echo "$PLAN_OUTPUT" | grep -c "No changes\|Nothing to do\|up to date" || true)
+
+          if [ "$PLAN_OUTCOME" = "failure" ]; then
+            STATUS="## FAIL: Snowflake Schema Plan -- $ENV_NAME"
+          elif [ "$NO_CHANGES" -gt 0 ] || [ "$PENDING" -eq 0 ]; then
+            STATUS="## OK: Snowflake Schema Plan -- $ENV_NAME (no changes)"
+          else
+            STATUS="## PENDING: Snowflake Schema Plan -- $ENV_NAME ($PENDING migration(s) pending)"
+          fi
+
+          {
+            echo "$STATUS"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Environment | \`$ENV_NAME\` |"
+            echo "| Database | \`${{ steps.env-config.outputs.sf_database }}\` |"
+            echo "| Role | \`${{ steps.env-config.outputs.sf_role }}\` |"
+            echo "| Commit | \`${{ github.sha }}\` |"
+            echo "| Triggered by | ${{ github.actor }} |"
+            echo ""
+            if [ "$PENDING" -gt 0 ]; then
+              echo "### Pending migrations"
+              echo "\`\`\`"
+              echo "$PLAN_OUTPUT" | grep -E "V[0-9]|R[0-9]|A[0-9]|Applying|Would" | head -30 || true
+              echo "\`\`\`"
+            fi
+            echo ""
+            echo "<details><summary><b> Full dry-run output</b></summary>"
+            echo ""
+            echo "\`\`\`"
+            echo "$PLAN_OUTPUT" | tail -200
+            echo "\`\`\`"
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post Snowflake Plan to PR
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b
+        env:
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          ENV_NAME:     ${{ matrix.env }}
+          SF_DATABASE:  ${{ steps.env-config.outputs.sf_database }}
+        with:
+          script: |
+            const fs = require('fs');
+            const env = process.env.ENV_NAME;
+            const outcome = process.env.PLAN_OUTCOME;
+            const sfDb = process.env.SF_DATABASE;
+            const fullOutput = fs.existsSync('/tmp/plan_output.txt')
+              ? fs.readFileSync('/tmp/plan_output.txt', 'utf8')
+              : '(no output captured)';
+            const planOutput = fullOutput.slice(-3000);
+
+            const pending = (fullOutput.match(/Applying change script|Would apply|script.*pending/g) || []).length;
+
+            let status;
+            if (outcome === 'failure') {
+              status = '## \u274c Snowflake Schema Plan \u2014 ' + env + ' FAILED';
+            } else if (outcome === 'success' && pending === 0) {
+              status = '## \u2705 Snowflake Schema Plan \u2014 ' + env + ' (no pending migrations)';
+            } else if (outcome === 'success') {
+              status = '## \ud83d\udccb Snowflake Schema Plan \u2014 ' + env + ' (' + pending + ' migration(s) pending)';
+            } else {
+              status = '## \u26a0\ufe0f Snowflake Schema Plan \u2014 ' + env + ' (' + outcome + ')';
+            }
+
+            const body = [
+              status, '',
+              '| Field | Value |', '|---|---|',
+              '| **Environment** | `' + env + '` |',
+              '| **Database** | `' + sfDb + '` |',
+              '| **Commit** | `' + context.sha.substring(0, 8) + '` |',
+              '| **Triggered by** | @' + context.actor + ' |',
+              '| **Run** | [`' + context.runId + '`](' + context.serverUrl + '/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId + ') |',
+              '',
+              '<details><summary><b>Dry-run output</b></summary>',
+              '', '```', planOutput, '```', '</details>',
+              '',
+              '<sub>Updated automatically \u2014 Snowflake Schema Plan</sub>',
+            ].join('\n');
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number,
+            });
+            const existing = comments.find(c =>
+              c.user.type === 'Bot' &&
+              c.body.includes('Snowflake Schema Plan') &&
+              c.body.includes('Environment** | `' + env + '`')
+            );
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                comment_id: existing.id, body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner, repo: context.repo.repo, body,
+              });
+            }
+
+      - name: Clean up private key
+        if: always()
+        run: rm -f /tmp/sf_pkey.pem /tmp/plan_output.txt
+
+  # ============================================================================
+  # APPLY -- needs plan; gated by GitHub Environment approval for stage/prod
+  # ============================================================================
+  snowflake-apply:
+    name: ${{ matrix.env }} -- Snowflake Schema Apply
+    needs: [detect-environments, snowflake-plan]
+    if: needs.snowflake-plan.result == 'success' && needs.detect-environments.outputs.plan_only != 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ matrix.env }}
+    concurrency:
+      group: snowflake-${{ matrix.env }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        env: ${{ fromJSON(needs.detect-environments.outputs.environments) }}
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+
+      - name: Install schemachange
+        run: pip install -r db/requirements.txt
+
+      - name: Resolve environment config
+        id: env-config
+        shell: bash
+        run: |
+          case "${{ matrix.env }}" in
+            dev)
+              echo "sf_database=TELECOM_AUDIT_DB_DEV"             >> "$GITHUB_OUTPUT"
+              echo "sf_role=TELECOM_AUDIT_DEV_ADMIN_ROLE"            >> "$GITHUB_OUTPUT"
+              echo "sf_warehouse=TELECOM_AUDIT_WH_S"                   >> "$GITHUB_OUTPUT"
+              echo "etl_role=TELECOM_AUDIT_DEV_ETL_ROLE"        >> "$GITHUB_OUTPUT"
+              echo "ddl_role=TELECOM_AUDIT_DEV_ADMIN_ROLE"           >> "$GITHUB_OUTPUT"
+              ;;
+            stage)
+              echo "sf_database=TELECOM_AUDIT_DB_STAGE"          >> "$GITHUB_OUTPUT"
+              echo "sf_role=TELECOM_AUDIT_STAGE_ADMIN_ROLE"        >> "$GITHUB_OUTPUT"
+              echo "sf_warehouse=TELECOM_AUDIT_WH_S"                   >> "$GITHUB_OUTPUT"
+              echo "etl_role=TELECOM_AUDIT_STAGE_ETL_ROLE"    >> "$GITHUB_OUTPUT"
+              echo "ddl_role=TELECOM_AUDIT_STAGE_ADMIN_ROLE"       >> "$GITHUB_OUTPUT"
+              ;;
+            prod)
+              echo "sf_database=TELECOM_AUDIT_DB_PROD"             >> "$GITHUB_OUTPUT"
+              echo "sf_role=TELECOM_AUDIT_PROD_ADMIN_ROLE"           >> "$GITHUB_OUTPUT"
+              echo "sf_warehouse=TELECOM_AUDIT_WH_S"                   >> "$GITHUB_OUTPUT"
+              echo "etl_role=TELECOM_AUDIT_PROD_ETL_ROLE"       >> "$GITHUB_OUTPUT"
+              echo "ddl_role=TELECOM_AUDIT_PROD_ADMIN_ROLE"          >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Write Snowflake private key
+        shell: bash
+        env:
+          SF_PKEY: ${{ matrix.env == 'prod' && secrets.SNOWFLAKE_DDL_PKEY_PROD || secrets.SNOWFLAKE_DDL_PKEY_NONPROD }}
+        run: |
+          export SF_PKEY
+          python3 - <<'PYEOF' > /tmp/sf_pkey.pem
+          import re, os
+          raw = os.environ["SF_PKEY"].strip()
+          m_b = re.search(r"-----BEGIN [^-]+-----", raw)
+          m_e = re.search(r"-----END [^-]+-----", raw)
+          if m_b and m_e:
+              b, e = m_b.group(0), m_e.group(0)
+              body = re.sub(r"\s+", "", raw[raw.find(b)+len(b):raw.rfind(e)])
+              print(b)
+              for i in range(0, len(body), 64):
+                  print(body[i:i+64])
+              print(e)
+          else:
+              print(raw)
+          PYEOF
+          chmod 600 /tmp/sf_pkey.pem
+          unset SF_PKEY
+
+      - name: Check for pending migrations
+        id: pre-check
+        working-directory: db
+        shell: bash
+        env:
+          SF_DATABASE: ${{ steps.env-config.outputs.sf_database }}
+          SF_ROLE:     ${{ steps.env-config.outputs.sf_role }}
+          SF_WH:       ${{ steps.env-config.outputs.sf_warehouse }}
+          ETL_ROLE:    ${{ steps.env-config.outputs.etl_role }}
+          DDL_ROLE:    ${{ steps.env-config.outputs.ddl_role }}
+          SF_USER:     ${{ matrix.env == 'prod' && secrets.SNOWFLAKE_DDL_USERNAME_PROD || secrets.SNOWFLAKE_DDL_USERNAME_NONPROD }}
+          SNOWFLAKE_PRIVATE_KEY_PATH: /tmp/sf_pkey.pem
+        run: |
+          VARS=$(jq -n \
+            --arg db  "$SF_DATABASE" \
+            --arg sc  "SERVICE_AGREEMENTS" \
+            --arg vi  "VENDOR_INVENTORY" \
+            --arg ie  "INVOICE_EXTRACT_SCHEMA" \
+            --arg er  "$ETL_ROLE" \
+            --arg dr  "$DDL_ROLE" \
+            '{"database":$db,"schema":$sc,"vendor_inventory_schema":$vi,"invoice_extract_schema":$ie,"etl_role":$er,"ddl_role":$dr}')
+
+          schemachange deploy \
+            --config-folder . \
+            --snowflake-account "${{ env.SNOWFLAKE_ACCOUNT }}" \
+            --snowflake-user    "$SF_USER" \
+            --snowflake-database "$SF_DATABASE" \
+            --snowflake-schema   "SERVICE_AGREEMENTS" \
+            --snowflake-warehouse "$SF_WH" \
+            --snowflake-role      "$SF_ROLE" \
+            --change-history-table "$SF_DATABASE.SERVICE_AGREEMENTS.SCHEMACHANGE_HISTORY" \
+            --vars "$VARS" \
+            --dry-run \
+            --verbose 2>&1 | tee /tmp/precheck_output.txt
+          PIPEFAIL=${PIPESTATUS[0]}
+
+          PENDING=$(grep -c "Applying change script\|Would apply\|script.*pending" /tmp/precheck_output.txt || true)
+          if [ "$PENDING" -eq 0 ]; then
+            echo "::notice::No pending migrations for ${{ matrix.env }} -- skipping apply."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+          exit $PIPEFAIL
+
+      - name: Apply Snowflake Schema
+        id: apply
+        if: steps.pre-check.outputs.skip != 'true'
+        working-directory: db
+        shell: bash
+        env:
+          SF_DATABASE: ${{ steps.env-config.outputs.sf_database }}
+          SF_ROLE:     ${{ steps.env-config.outputs.sf_role }}
+          SF_WH:       ${{ steps.env-config.outputs.sf_warehouse }}
+          ETL_ROLE:    ${{ steps.env-config.outputs.etl_role }}
+          DDL_ROLE:    ${{ steps.env-config.outputs.ddl_role }}
+          SF_USER:     ${{ matrix.env == 'prod' && secrets.SNOWFLAKE_DDL_USERNAME_PROD || secrets.SNOWFLAKE_DDL_USERNAME_NONPROD }}
+          SNOWFLAKE_PRIVATE_KEY_PATH: /tmp/sf_pkey.pem
+        run: |
+          VARS=$(jq -n \
+            --arg db  "$SF_DATABASE" \
+            --arg sc  "SERVICE_AGREEMENTS" \
+            --arg vi  "VENDOR_INVENTORY" \
+            --arg ie  "INVOICE_EXTRACT_SCHEMA" \
+            --arg er  "$ETL_ROLE" \
+            --arg dr  "$DDL_ROLE" \
+            '{"database":$db,"schema":$sc,"vendor_inventory_schema":$vi,"invoice_extract_schema":$ie,"etl_role":$er,"ddl_role":$dr}')
+
+          schemachange deploy \
+            --config-folder . \
+            --snowflake-account "${{ env.SNOWFLAKE_ACCOUNT }}" \
+            --snowflake-user    "$SF_USER" \
+            --snowflake-database "$SF_DATABASE" \
+            --snowflake-schema   "SERVICE_AGREEMENTS" \
+            --snowflake-warehouse "$SF_WH" \
+            --snowflake-role      "$SF_ROLE" \
+            --change-history-table "$SF_DATABASE.SERVICE_AGREEMENTS.SCHEMACHANGE_HISTORY" \
+            --vars "$VARS" \
+            --verbose 2>&1 | tee /tmp/apply_output.txt
+          pipefail_exit=${PIPESTATUS[0]}
+          exit $pipefail_exit
+
+      - name: Post apply summary
+        if: always()
+        shell: bash
+        env:
+          ENV_NAME:      ${{ matrix.env }}
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+        run: |
+          APPLY_OUTPUT=$(cat /tmp/apply_output.txt 2>/dev/null || echo "No apply output captured")
+          APPLIED=$(echo "$APPLY_OUTPUT" | grep -c "Applying change script\|Successfully applied" || true)
+
+          if [ "$APPLY_OUTCOME" = "failure" ]; then
+            STATUS="## FAIL: Snowflake Schema Apply -- $ENV_NAME"
+          elif [ "$APPLY_OUTCOME" = "skipped" ]; then
+            STATUS="## SKIP: Snowflake Schema Apply -- $ENV_NAME (no pending migrations -- apply intentionally skipped)"
+          elif [ "$APPLIED" -eq 0 ]; then
+            STATUS="## OK: Snowflake Schema Apply -- $ENV_NAME (already up to date)"
+          else
+            STATUS="## OK: Snowflake Schema Apply -- $ENV_NAME ($APPLIED migration(s) applied)"
+          fi
+
+          {
+            echo "$STATUS"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Environment | \`$ENV_NAME\` |"
+            echo "| Database | \`${{ steps.env-config.outputs.sf_database }}\` |"
+            echo "| Commit | \`${{ github.sha }}\` |"
+            echo "| Applied by | ${{ github.actor }} |"
+            echo ""
+            echo "<details><summary><b> Full apply output</b></summary>"
+            echo ""
+            echo "\`\`\`"
+            echo "$APPLY_OUTPUT" | tail -200
+            echo "\`\`\`"
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up private key
+        if: always()
+        run: rm -f /tmp/sf_pkey.pem /tmp/apply_output.txt

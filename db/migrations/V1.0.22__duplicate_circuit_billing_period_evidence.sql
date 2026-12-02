@@ -1,0 +1,1445 @@
+-- =============================================================================
+-- V1.0.22 -- Duplicate circuit anomalies: billing-period evidence
+--
+-- Rule 6 (duplicate_circuit_on_invoice) compares canonical circuit occurrences
+-- by service period. Adjacent, non-overlapping periods (including an
+-- Oct/Nov/Dec back-billed or true-up invoice) are not duplicate billing;
+-- overlapping periods and occurrences with an ambiguous date remain reviewable.
+-- Each finding carries the flagged charge's own billing_period_start and
+-- billing_period_end, falling back to the literal "unknown" when a date is
+-- missing.
+-- V1.0.41 is the forward deployment migration for environments that already
+-- applied this version.
+-- =============================================================================
+USE DATABASE {{ database }};
+USE SCHEMA {{ schema }};
+
+CREATE OR REPLACE PROCEDURE sp_detect_anomalies(invoice_id VARCHAR)
+    RETURNS VARCHAR
+    LANGUAGE PYTHON
+    RUNTIME_VERSION = '3.11'
+    PACKAGES = ('snowflake-snowpark-python')
+    HANDLER = 'handler'
+    COMMENT = 'Phase 1: period-aware duplicate circuit detection with idempotent anomaly persistence.'
+    EXECUTE AS CALLER
+AS
+$$from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+import uuid
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
+
+from snowflake.snowpark import Session
+
+_LOG = logging.getLogger("sa.sp_detect_anomalies")
+
+_DETECTION_RULE = "rule"
+_DETECTION_LLM = "llm"
+
+_CORTEX_MODEL = "mistral-large2"
+
+_SEVERITY_LOW = "low"
+_SEVERITY_MEDIUM = "medium"
+_SEVERITY_HIGH = "high"
+_SEVERITY_CRITICAL = "critical"
+
+_STATUS_OPEN = "open"
+
+_INVOICE_STATUS_PASS = "PASS"
+_INVOICE_STATUS_WARNING = "WARNING"
+_INVOICE_STATUS_FAIL = "FAIL"
+_INVOICE_APPROVAL_THRESHOLD = Decimal("25000")
+
+_CREDIT_KEYWORDS = frozenset([
+    "usac", "e-rate", "rhc", "discount", "promo", "promotional",
+    "adjustment", "rebate", "refund", "credit",
+])
+
+_LLM_PROMPT = """You are a telecom contract analyst. A price variance was detected on an invoice.
+Decide if there is a legitimate rate amendment or special pricing that explains it.
+Return ONLY valid JSON: {"legitimate": bool, "reasoning": string, "severity": "low"|"medium"|"high"|"critical"}.
+
+Vendor inventory excerpt:
+{contract_excerpt}
+
+Invoice charge:
+{invoice_excerpt}
+"""
+
+
+@dataclass(frozen=True)
+class _ChargeRow:
+    charge_id: str
+    invoice_id: str
+    so_id: str | None
+    service_id: str | None
+    circuit_id: str | None
+    description: str | None
+    charge_type: str | None
+    invoiced_amount: Decimal
+    contracted_amount: Decimal | None
+    delta_pct: Decimal | None
+    match_status: str | None
+    invoiced_bandwidth_mbps: float | None
+    contracted_bandwidth_mbps: float | None
+    billing_period_start: Any
+    billing_period_end: Any
+
+
+@dataclass
+class _DetectedAnomaly:
+    anomaly_type: str
+    severity: str
+    description: str
+    invoice_amount: Decimal | None
+    expected_amount: Decimal | None
+    delta_pct: Decimal | None
+    detection_method: str
+    so_id: str | None = None
+    contract_id: str | None = None
+    cortex_reasoning: dict[str, Any] | None = None
+    source_charge_id: str | None = None
+
+
+@dataclass
+class _RunCounters:
+    by_type: dict[str, int] = field(default_factory=dict)
+    by_severity: dict[str, int] = field(default_factory=dict)
+
+    def record(self, anomaly: _DetectedAnomaly) -> None:
+        self.by_type[anomaly.anomaly_type] = self.by_type.get(anomaly.anomaly_type, 0) + 1
+        self.by_severity[anomaly.severity] = self.by_severity.get(anomaly.severity, 0) + 1
+
+
+def _log(event: str, **fields: Any) -> None:
+    _LOG.info(json.dumps({"event": event, **fields}, default=str))
+
+
+def _row_get(row: Any, key: str) -> Any:
+    upper = key.upper()
+    if hasattr(row, "as_dict"):
+        data = row.as_dict()
+        return data.get(upper, data.get(key))
+    if isinstance(row, dict):
+        return row.get(upper, row.get(key))
+    try:
+        return row[upper]
+    except (KeyError, TypeError, IndexError):
+        return row[key]
+
+
+def _row_get_optional(row: Any, key: str) -> Any:
+    try:
+        return _row_get(row, key)
+    except (KeyError, TypeError, IndexError, AttributeError):
+        return None
+
+
+def _snapshot_is_newer(candidate: Any, current: Any) -> bool:
+    if candidate is None:
+        return False
+    if current is None:
+        return True
+    return candidate > current
+
+
+def _latest_inventory_rows_by_circuit(rows: list[Any]) -> list[Any]:
+    latest: dict[str, Any] = {}
+    for row in rows:
+        circuit_id = _row_get_optional(row, "CIRCUIT_ID")
+        if not circuit_id:
+            continue
+        key = _normalize_circuit_id(str(circuit_id))
+        if key is None:
+            continue
+        current = latest.get(key)
+        row_snapshot = _row_get_optional(row, "SNAPSHOT_DATE")
+        current_snapshot = _row_get_optional(current, "SNAPSHOT_DATE") if current else None
+        if current is None or _snapshot_is_newer(row_snapshot, current_snapshot):
+            latest[key] = row
+    return list(latest.values())
+
+
+def _to_decimal(value: Any) -> Decimal:
+    if value is None or value == "":
+        return Decimal("0")
+    return Decimal(str(value))
+
+
+def _to_optional_decimal(value: Any) -> Decimal | None:
+    if value is None or value == "":
+        return None
+    return Decimal(str(value))
+
+
+def _normalize_circuit_id(circuit_id: str | None) -> str | None:
+    if circuit_id is None:
+        return None
+    normalized = re.sub(r"[^0-9A-Za-z]", "", str(circuit_id)).upper()
+    return normalized or None
+
+
+def _is_billable_charge(charge: _ChargeRow) -> bool:
+    if charge.invoiced_amount <= 0:
+        return False
+    if (charge.match_status or "").strip().casefold() == "excluded":
+        return False
+    charge_type = (charge.charge_type or "").strip().casefold()
+    return charge_type not in {"adjustment", "credit", "reversal", "nrc"}
+
+
+def _is_reviewable_charge(charge: _ChargeRow) -> bool:
+    if (charge.match_status or "").strip().casefold() == "excluded":
+        return False
+    if charge.invoiced_amount <= 0:
+        return False
+    charge_type = (charge.charge_type or "").strip().casefold()
+    return charge_type not in {"adjustment", "credit", "reversal", "nrc"}
+
+
+def _format_invoice_amount(amount: Decimal) -> str:
+    text = format(amount, "f")
+    if "." not in text:
+        return f"${text}.00"
+    integer, fraction = text.split(".", 1)
+    fraction = fraction.rstrip("0")
+    return f"${integer}.{fraction.ljust(2, '0')}"
+
+
+def _format_billing_period_date(value: Any) -> str:
+    if value is None or value == "":
+        return "unknown"
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+# ---------------------------------------------------------------------------
+# Invoice existence check -- now reads from LLM_INVOICE_EXTRACT
+# ---------------------------------------------------------------------------
+
+
+def _ensure_invoice_exists(session: Session, invoice_id: str) -> dict[str, Any]:
+    """Verify invoice exists in LLM_INVOICE_EXTRACT and return header data."""
+    rows = session.sql(
+        "SELECT invoice_extract_id, invoice_id, vendor_name, total_amount, "
+        "  billing_period_start, billing_period_end, invoice_date "
+        "FROM INVOICE_EXTRACT_SCHEMA.LLM_INVOICE_EXTRACT WHERE invoice_id = ? "
+        "ORDER BY COALESCE(updated_at, ingested_at) DESC, invoice_extract_id DESC LIMIT 1",
+        params=[invoice_id],
+    ).collect()
+    if not rows:
+        raise ValueError(f"invoice_id={invoice_id} not found in LLM_INVOICE_EXTRACT")
+    row = rows[0]
+    return {
+        "invoice_id": _row_get(row, "INVOICE_ID"),
+        "invoice_extract_id": str(_row_get(row, "INVOICE_EXTRACT_ID")),
+        "vendor_name": _row_get(row, "VENDOR_NAME"),
+        "total_amount": _to_decimal(_row_get(row, "TOTAL_AMOUNT")),
+        "period_start": _row_get(row, "BILLING_PERIOD_START"),
+        "period_end": _row_get(row, "BILLING_PERIOD_END"),
+        "invoice_date": _row_get(row, "INVOICE_DATE"),
+    }
+
+
+def _fetch_charges(session: Session, invoice_id: str) -> list[_ChargeRow]:
+    rows = session.sql(
+        "SELECT charge_id, invoice_id, so_id, service_id, circuit_id, description, "
+        "  charge_type, invoiced_amount, contracted_amount, delta_pct, match_status, "
+        "  invoiced_bandwidth_mbps, contracted_bandwidth_mbps, "
+        "  billing_period_start, billing_period_end "
+        "FROM SA_INVOICE_CHARGE WHERE invoice_id = ? "
+        "ORDER BY billing_period_start NULLS LAST, billing_period_end NULLS LAST, "
+        "  service_id NULLS LAST, circuit_id NULLS LAST, charge_id",
+        params=[invoice_id],
+    ).collect()
+    charges: list[_ChargeRow] = []
+    for row in rows:
+        circuit_id = _normalize_circuit_id(_row_get(row, "CIRCUIT_ID"))
+        charges.append(
+            _ChargeRow(
+                charge_id=str(_row_get(row, "CHARGE_ID")),
+                invoice_id=str(_row_get(row, "INVOICE_ID")),
+                so_id=_row_get(row, "SO_ID"),
+                service_id=_row_get(row, "SERVICE_ID"),
+                circuit_id=circuit_id,
+                description=_row_get(row, "DESCRIPTION"),
+                charge_type=_row_get(row, "CHARGE_TYPE"),
+                invoiced_amount=_to_decimal(_row_get(row, "INVOICED_AMOUNT")),
+                contracted_amount=_to_optional_decimal(_row_get(row, "CONTRACTED_AMOUNT")),
+                delta_pct=_to_optional_decimal(_row_get(row, "DELTA_PCT")),
+                match_status=_row_get(row, "MATCH_STATUS"),
+                invoiced_bandwidth_mbps=_row_get(row, "INVOICED_BANDWIDTH_MBPS"),
+                contracted_bandwidth_mbps=_row_get(row, "CONTRACTED_BANDWIDTH_MBPS"),
+                billing_period_start=_row_get(row, "BILLING_PERIOD_START"),
+                billing_period_end=_row_get(row, "BILLING_PERIOD_END"),
+            )
+        )
+    return _net_reversal_credits(charges)
+
+
+def _charge_service_month_key(charge: _ChargeRow) -> tuple[str, int, int] | None:
+    if not charge.circuit_id:
+        return None
+    charge_type = (charge.charge_type or "").strip().casefold()
+    if charge_type and charge_type not in {"mrc", "adjustment", "credit", "reversal"}:
+        return None
+    start = _parse_period_date(charge.billing_period_start)
+    end = _parse_period_date(charge.billing_period_end)
+    if not start or not end or start > end:
+        return None
+    circuit_id = _normalize_circuit_id(charge.circuit_id)
+    return (circuit_id, start.year, start.month) if circuit_id else None
+
+
+def _net_reversal_credits(charges: list[_ChargeRow]) -> list[_ChargeRow]:
+    credits: dict[tuple[str, int, int], Decimal] = {}
+    for charge in charges:
+        if charge.invoiced_amount >= 0:
+            continue
+        key = _charge_service_month_key(charge)
+        if key:
+            credits[key] = credits.get(key, Decimal("0")) + abs(charge.invoiced_amount)
+
+    if not credits:
+        return charges
+
+    netted: list[_ChargeRow] = []
+    for charge in charges:
+        key = _charge_service_month_key(charge)
+        remaining_credit = credits.get(key, Decimal("0")) if key else Decimal("0")
+        if key and charge.invoiced_amount > 0 and remaining_credit > 0:
+            applied = min(charge.invoiced_amount, remaining_credit)
+            amount = charge.invoiced_amount - applied
+            credits[key] = remaining_credit - applied
+            delta_pct = charge.delta_pct
+            if charge.contracted_amount not in (None, Decimal("0")):
+                delta_pct = (
+                    (amount - charge.contracted_amount)
+                    / charge.contracted_amount
+                    * Decimal("100")
+                )
+            charge = replace(
+                charge,
+                invoiced_amount=amount,
+                delta_pct=delta_pct,
+            )
+        netted.append(charge)
+    return netted
+
+
+# ---------------------------------------------------------------------------
+# Rule 1: PRICE_VARIANCE (invoice vs vendor-stated MRC)
+# ---------------------------------------------------------------------------
+
+
+def _severity_for_price_variance(delta_pct: Decimal) -> str:
+    magnitude = abs(delta_pct)
+    if magnitude > Decimal("50"):
+        return _SEVERITY_CRITICAL
+    if magnitude > Decimal("20"):
+        return _SEVERITY_HIGH
+    if magnitude > Decimal("10"):
+        return _SEVERITY_MEDIUM
+    return _SEVERITY_LOW
+
+
+def _check_price_variance(charges: list[_ChargeRow]) -> list[_DetectedAnomaly]:
+    out: list[_DetectedAnomaly] = []
+    for charge in charges:
+        if not _is_billable_charge(charge):
+            continue
+        # Compare amounts directly for exact-match detection.
+        # Skip if contracted_amount is None/0 -- cannot compute meaningful variance
+        # (None means unmatched circuit; 0 means vendor MRC is zero, likely data gap).
+        if charge.contracted_amount is None or charge.contracted_amount == 0:
+            continue
+        if charge.invoiced_amount == charge.contracted_amount:
+            continue
+        # Compute delta_pct for severity/messaging if not already available
+        delta_pct = charge.delta_pct
+        if delta_pct is None:
+            delta_pct = (
+                (charge.invoiced_amount - charge.contracted_amount)
+                / charge.contracted_amount * 100
+            )
+        out.append(
+            _DetectedAnomaly(
+                anomaly_type="PRICE_VARIANCE",
+                severity=_severity_for_price_variance(delta_pct),
+                description=(
+                    f"Circuit {charge.circuit_id}: invoiced ${charge.invoiced_amount} "
+                    f"vs vendor-stated MRC ${charge.contracted_amount} "
+                    f"(delta {delta_pct:.1f}%)"
+                ),
+                invoice_amount=charge.invoiced_amount,
+                expected_amount=charge.contracted_amount,
+                delta_pct=delta_pct,
+                detection_method=_DETECTION_RULE,
+                so_id=charge.so_id,
+                source_charge_id=charge.charge_id,
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Rule 2: PHANTOM_BILLING (billed circuit not in vendor inventory)
+# ---------------------------------------------------------------------------
+
+
+def _check_phantom_billing(charges: list[_ChargeRow]) -> list[_DetectedAnomaly]:
+    out: list[_DetectedAnomaly] = []
+    for charge in charges:
+        if not _is_billable_charge(charge):
+            continue
+        if (charge.match_status or "").lower() != "unmatched":
+            continue
+        out.append(
+            _DetectedAnomaly(
+                anomaly_type="PHANTOM_BILLING",
+                severity=_SEVERITY_HIGH,
+                description=(
+                    f"Circuit {charge.circuit_id or '(unknown)'}: billed ${charge.invoiced_amount} "
+                    f"but not found in vendor inventory"
+                ),
+                invoice_amount=charge.invoiced_amount,
+                expected_amount=None,
+                delta_pct=None,
+                detection_method=_DETECTION_RULE,
+                so_id=None,
+                source_charge_id=charge.charge_id,
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Rule 3: DISCONNECTED_BILLING (circuit in inventory but status != Active)
+# ---------------------------------------------------------------------------
+
+
+def _check_disconnected_billing(
+    session: Session, charges: list[_ChargeRow], target_snapshot: Any = None,
+) -> list[_DetectedAnomaly]:
+    """Flag charges where the circuit exists in inventory but is not Active."""
+    # Collect all relevant circuit IDs to prefetch in one query
+    relevant_circuits = [
+        _normalize_circuit_id(str(c.circuit_id)) for c in charges
+        if c.circuit_id and _is_billable_charge(c) and (c.match_status or "").lower() != "unmatched"
+    ]
+    relevant_circuits = [circuit for circuit in relevant_circuits if circuit is not None]
+    if not relevant_circuits:
+        return []
+
+    # Prefetch all statuses in a single query
+    status_cache: dict[tuple[str, str | None], str | None] = {}
+    placeholders = ", ".join(["?"] * len(relevant_circuits))
+    qualify_clause = (
+        " QUALIFY ROW_NUMBER() OVER "
+        "(PARTITION BY REGEXP_REPLACE(UPPER(CIRCUIT_ID), '[^0-9A-Z]', '') "
+        ", DATE_TRUNC('MONTH', SNAPSHOT_DATE) ORDER BY SNAPSHOT_DATE DESC) = 1"
+    )
+    query_params = relevant_circuits
+    rows = session.sql(
+        f"SELECT CIRCUIT_ID, STATUS, SNAPSHOT_DATE FROM VENDOR_INVENTORY.SERVICE_INVENTORY "
+        f"WHERE REGEXP_REPLACE(UPPER(CIRCUIT_ID), '[^0-9A-Z]', '') IN "
+        f"({placeholders}){qualify_clause}",
+        params=query_params,
+    ).collect()
+    for row in rows:
+        cid = _normalize_circuit_id(str(_row_get(row, "CIRCUIT_ID")))
+        if cid is None:
+            continue
+        status_cache[(cid, _snapshot_month_key(_row_get(row, "SNAPSHOT_DATE")))] = _row_get(
+            row, "STATUS"
+        )
+
+    out: list[_DetectedAnomaly] = []
+    for charge in charges:
+        if not charge.circuit_id or not _is_billable_charge(charge):
+            continue
+        if (charge.match_status or "").lower() == "unmatched":
+            continue  # Already flagged as PHANTOM_BILLING
+        circuit = _normalize_circuit_id(charge.circuit_id)
+        if circuit is None:
+            continue
+        charge_snapshot = _charge_target_snapshot(charge, target_snapshot)
+        month_key = _snapshot_month_key(charge_snapshot)
+        status = status_cache.get((circuit, month_key))
+        if status is None and month_key is not None:
+            status = status_cache.get((circuit, None))
+        status_text = str(status or "").strip()
+        if not status_text or status_text.casefold() == "active":
+            continue
+        out.append(
+            _DetectedAnomaly(
+                anomaly_type="DISCONNECTED_BILLING",
+                severity=_SEVERITY_HIGH,
+                description=(
+                    f"Circuit {circuit}: billed ${charge.invoiced_amount} but "
+                    f"inventory shows status '{status_text}' (not Active)"
+                ),
+                invoice_amount=charge.invoiced_amount,
+                expected_amount=None,
+                delta_pct=None,
+                detection_method=_DETECTION_RULE,
+                so_id=charge.so_id,
+                source_charge_id=charge.charge_id,
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Rule 4: MISSING_BILLING (active in vendor inventory, not on invoice)
+# ---------------------------------------------------------------------------
+
+
+def _check_missing_billing(
+    session: Session, invoice_id: str, charges: list[_ChargeRow], vendor_name: str,
+    target_snapshot: Any = None,
+) -> list[_DetectedAnomaly]:
+    """Find active circuits in SERVICE_INVENTORY for this vendor not billed on invoice."""
+    billed_circuits = {
+        circuit
+        for c in charges
+        if c.circuit_id
+        and _is_billable_charge(c)
+        for circuit in [_normalize_circuit_id(c.circuit_id)]
+        if circuit is not None
+    }
+    query = (
+        "SELECT CIRCUIT_ID, MRC, SERVICE_SUMMARY, SERVICE_SPEED_MBPS, STATUS, SNAPSHOT_DATE "
+        "FROM VENDOR_INVENTORY.SERVICE_INVENTORY "
+        "WHERE VENDOR = ?"
+    )
+    params = [vendor_name]
+    if target_snapshot is not None:
+        query += " AND DATE_TRUNC('MONTH', SNAPSHOT_DATE) = DATE_TRUNC('MONTH', TRY_TO_DATE(?))"
+        params.append(target_snapshot)
+    rows_raw = session.sql(query, params=params).collect()
+    out: list[_DetectedAnomaly] = []
+    for row in _latest_inventory_rows_by_circuit(rows_raw):
+        if str(_row_get(row, "STATUS") or "").strip().casefold() != "active":
+            continue
+        circuit = _normalize_circuit_id(str(_row_get(row, "CIRCUIT_ID")))
+        if circuit is None:
+            continue
+        if circuit in billed_circuits:
+            continue
+        mrc = _to_optional_decimal(_row_get(row, "MRC"))
+        summary = _row_get(row, "SERVICE_SUMMARY") or ""
+        out.append(
+            _DetectedAnomaly(
+                anomaly_type="MISSING_BILLING",
+                severity=_SEVERITY_MEDIUM,
+                description=(
+                    f"Active circuit {circuit} ({summary[:80]}) "
+                    f"not billed on invoice {invoice_id}. Vendor MRC: ${mrc}"
+                ),
+                invoice_amount=Decimal("0"),
+                expected_amount=mrc,
+                delta_pct=None,
+                detection_method=_DETECTION_RULE,
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Rule 5: BANDWIDTH_MISMATCH
+# ---------------------------------------------------------------------------
+
+
+def _check_bandwidth_mismatch(charges: list[_ChargeRow]) -> list[_DetectedAnomaly]:
+    out: list[_DetectedAnomaly] = []
+    for charge in charges:
+        if not _is_billable_charge(charge):
+            continue
+        if charge.invoiced_bandwidth_mbps is None or charge.contracted_bandwidth_mbps is None:
+            continue
+        if float(charge.invoiced_bandwidth_mbps) == float(charge.contracted_bandwidth_mbps):
+            continue
+        out.append(
+            _DetectedAnomaly(
+                anomaly_type="BANDWIDTH_MISMATCH",
+                severity=_SEVERITY_MEDIUM,
+                description=(
+                    f"Circuit {charge.circuit_id}: invoice shows "
+                    f"{charge.invoiced_bandwidth_mbps}Mbps but inventory shows "
+                    f"{charge.contracted_bandwidth_mbps}Mbps"
+                ),
+                invoice_amount=charge.invoiced_amount,
+                expected_amount=charge.contracted_amount,
+                delta_pct=charge.delta_pct,
+                detection_method=_DETECTION_RULE,
+                so_id=charge.so_id,
+                source_charge_id=charge.charge_id,
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Rule 6: duplicate circuit on invoice
+# ---------------------------------------------------------------------------
+
+
+def _parse_period_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _snapshot_month_key(value: Any) -> str | None:
+    parsed = _parse_period_date(value)
+    return parsed.replace(day=1).isoformat() if parsed else None
+
+
+def _charge_target_snapshot(charge: _ChargeRow, fallback: Any = None) -> Any:
+    start = _parse_period_date(charge.billing_period_start)
+    end = _parse_period_date(charge.billing_period_end)
+    if start and end:
+        if start > end:
+            return None
+        return start.replace(day=1).isoformat()
+    return fallback
+
+
+def _billing_periods_overlap(left: _ChargeRow, right: _ChargeRow) -> bool:
+    left_start = _parse_period_date(left.billing_period_start)
+    left_end = _parse_period_date(left.billing_period_end)
+    right_start = _parse_period_date(right.billing_period_start)
+    right_end = _parse_period_date(right.billing_period_end)
+    if not left_start or not left_end or not right_start or not right_end:
+        return True
+    if left_start > left_end or right_start > right_end:
+        return True
+    return left_start <= right_end and right_start <= left_end
+
+
+def _check_duplicate_circuit_on_invoice(charges: list[_ChargeRow]) -> list[_DetectedAnomaly]:
+    """Flag repeated circuits only when billing periods overlap or are ambiguous."""
+    buckets: dict[str, list[_ChargeRow]] = {}
+    for charge in charges:
+        if not _is_billable_charge(charge):
+            continue
+        circuit_id = _normalize_circuit_id(charge.circuit_id)
+        if circuit_id is None:
+            continue
+        buckets.setdefault(circuit_id, []).append(charge)
+
+    out: list[_DetectedAnomaly] = []
+    for circuit_id in sorted(buckets):
+        group = sorted(
+            buckets[circuit_id],
+            key=lambda charge: (str(charge.charge_id), charge.invoiced_amount),
+        )
+        total_occurrences = len(group)
+        if total_occurrences <= 1:
+            continue
+        amount_details = ", ".join(_format_invoice_amount(charge.invoiced_amount) for charge in group)
+        for occurrence, charge in enumerate(group[1:], start=2):
+            if not any(_billing_periods_overlap(charge, prior) for prior in group[: occurrence - 1]):
+                continue
+            out.append(
+                _DetectedAnomaly(
+                    anomaly_type="duplicate_circuit_on_invoice",
+                    severity=_SEVERITY_CRITICAL,
+                    description=(
+                        f"circuit_id={circuit_id}; total_occurrences={total_occurrences}; "
+                        f"occurrence={occurrence}; charge_amounts=[{amount_details}]; "
+                        f"billing_period_start={_format_billing_period_date(charge.billing_period_start)}; "
+                        f"billing_period_end={_format_billing_period_date(charge.billing_period_end)}"
+                    ),
+                    invoice_amount=charge.invoiced_amount,
+                    expected_amount=charge.contracted_amount,
+                    delta_pct=charge.delta_pct,
+                    detection_method=_DETECTION_RULE,
+                    so_id=charge.so_id,
+                    source_charge_id=charge.charge_id,
+                )
+            )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Rule 7: INCORRECT_MAPPING (service category mismatch)
+# ---------------------------------------------------------------------------
+
+
+def _extract_category_from_description(description: str | None) -> str | None:
+    """Infer service category from invoice description text."""
+    if not description:
+        return None
+    desc_lower = description.lower()
+    if any(kw in desc_lower for kw in ("dia", "dedicated internet", "internet access")):
+        return "Internet"
+    if any(kw in desc_lower for kw in ("evpl", "e-lan", "ethernet", "vpls")):
+        return "Ethernet"
+    if "dark fiber" in desc_lower:
+        return "Dark Fiber"
+    if "voice" in desc_lower or "pots" in desc_lower:
+        return "Voice"
+    return None
+
+
+def _check_incorrect_mapping(
+    session: Session, charges: list[_ChargeRow], target_snapshot: Any = None,
+) -> list[_DetectedAnomaly]:
+    """Flag charges where invoice description implies a different service category than inventory."""
+    out: list[_DetectedAnomaly] = []
+    category_cache: dict[tuple[str, str | None], str | None] = {}
+    for charge in charges:
+        if (
+            not charge.circuit_id
+            or not _is_billable_charge(charge)
+            or (charge.match_status or "").lower() == "unmatched"
+        ):
+            continue
+        invoice_category = _extract_category_from_description(charge.description)
+        if not invoice_category:
+            continue
+        circuit = _normalize_circuit_id(charge.circuit_id)
+        if circuit is None:
+            continue
+        charge_snapshot = _charge_target_snapshot(charge, target_snapshot)
+        cache_key = (circuit, _snapshot_month_key(charge_snapshot))
+        if cache_key not in category_cache:
+            ic_query = (
+                "SELECT SERVICE_CATEGORY, STATUS FROM VENDOR_INVENTORY.SERVICE_INVENTORY "
+                "WHERE REGEXP_REPLACE(UPPER(CIRCUIT_ID), '[^0-9A-Z]', '') = ?"
+            )
+            ic_params: list[Any] = [circuit]
+            if charge_snapshot is not None:
+                ic_query += " AND DATE_TRUNC('MONTH', SNAPSHOT_DATE) = DATE_TRUNC('MONTH', TRY_TO_DATE(?))"
+                ic_params.append(charge_snapshot)
+            ic_query += " ORDER BY SNAPSHOT_DATE DESC LIMIT 1"
+            ic_rows = session.sql(ic_query, params=ic_params).collect()
+            if not ic_rows:
+                category_cache[cache_key] = None
+            elif str(_row_get(ic_rows[0], "STATUS") or "").strip().casefold() != "active":
+                category_cache[cache_key] = None
+            else:
+                category_cache[cache_key] = str(_row_get(ic_rows[0], "SERVICE_CATEGORY"))
+        inventory_category = category_cache[cache_key]
+        if not inventory_category:
+            continue
+        if invoice_category.lower() == inventory_category.lower():
+            continue
+        out.append(
+            _DetectedAnomaly(
+                anomaly_type="INCORRECT_MAPPING",
+                severity=_SEVERITY_MEDIUM,
+                description=(
+                    f"Circuit {circuit}: invoice describes as '{invoice_category}' "
+                    f"but inventory categorizes as '{inventory_category}'"
+                ),
+                invoice_amount=charge.invoiced_amount,
+                expected_amount=charge.contracted_amount,
+                delta_pct=None,
+                detection_method=_DETECTION_RULE,
+                so_id=charge.so_id,
+                source_charge_id=charge.charge_id,
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Rule 8: UNKNOWN_CREDIT (negative amount without known credit keywords)
+# ---------------------------------------------------------------------------
+
+
+def _check_unknown_credit(charges: list[_ChargeRow]) -> list[_DetectedAnomaly]:
+    """Flag credit lines (negative amounts) that don't have a known credit source."""
+    out: list[_DetectedAnomaly] = []
+    for charge in charges:
+        if charge.invoiced_amount >= 0:
+            continue
+        desc_lower = (charge.description or "").lower()
+        if any(kw in desc_lower for kw in _CREDIT_KEYWORDS):
+            continue  # Known credit type -- skip
+        out.append(
+            _DetectedAnomaly(
+                anomaly_type="UNKNOWN_CREDIT",
+                severity=_SEVERITY_LOW,
+                description=(
+                    f"Credit of ${abs(charge.invoiced_amount)} on circuit "
+                    f"{charge.circuit_id or '(unknown)'} -- source unclear: "
+                    f"'{(charge.description or '')[:100]}'"
+                ),
+                invoice_amount=charge.invoiced_amount,
+                expected_amount=None,
+                delta_pct=None,
+                detection_method=_DETECTION_RULE,
+                source_charge_id=charge.charge_id,
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Rule 9: UNCONTRACTED_SERVICE (in inventory, not in any SOF)
+# ---------------------------------------------------------------------------
+
+
+def _check_uncontracted_service(
+    session: Session, vendor_name: str, target_snapshot: Any = None,
+) -> list[_DetectedAnomaly]:
+    """Flag circuits in vendor inventory that have no matching SA_ORDER_SERVICE entry by location+MRC."""
+    # Get all contracted services for this vendor from SA tables
+    sof_rows = session.sql(
+        "SELECT loc.RAW_ADDRESS, os.MRC, os.PRODUCT_TYPE "
+        "FROM SA_ORDER_SERVICE os "
+        "JOIN SA_SERVICE_ORDER so ON so.SO_ID = os.SO_ID "
+        "JOIN SA_LOCATION loc ON loc.LOCATION_ID = os.LOCATION_A_ID "
+        "WHERE so.PROVIDER = ? AND so.STATUS = 'active'",
+        params=[vendor_name],
+    ).collect()
+    if not sof_rows:
+        return []  # No SA_ORDER_SERVICE data for this vendor -- can't compare
+
+    # Build set of (location_prefix, mrc) tuples from SA for matching
+    sof_signatures: set[tuple[str, Decimal]] = set()
+    for row in sof_rows:
+        loc = (str(_row_get(row, "RAW_ADDRESS") or "")).strip().lower()[:30]
+        mrc = _to_decimal(_row_get(row, "MRC") or "0")
+        sof_signatures.add((loc, mrc))
+
+    # Select the latest inventory row first, then evaluate its active status.
+    uc_query = (
+        "SELECT CIRCUIT_ID, A_LOCATION_ADDRESS, MRC, SERVICE_SUMMARY, STATUS, SNAPSHOT_DATE "
+        "FROM VENDOR_INVENTORY.SERVICE_INVENTORY "
+        "WHERE VENDOR = ?"
+    )
+    uc_params = [vendor_name]
+    if target_snapshot is not None:
+        uc_query += " AND DATE_TRUNC('MONTH', SNAPSHOT_DATE) = DATE_TRUNC('MONTH', TRY_TO_DATE(?))"
+        uc_params.append(target_snapshot)
+    inv_rows = session.sql(uc_query, params=uc_params).collect()
+
+    out: list[_DetectedAnomaly] = []
+    for row in _latest_inventory_rows_by_circuit(inv_rows):
+        if str(_row_get(row, "STATUS") or "").strip().casefold() != "active":
+            continue
+        loc = (str(_row_get(row, "A_LOCATION_ADDRESS") or "")).strip().lower()[:30]
+        mrc = _to_decimal(_row_get(row, "MRC") or "0")
+        if (loc, mrc) in sof_signatures:
+            continue  # Has a matching SOF entry
+        circuit_id = _normalize_circuit_id(str(_row_get(row, "CIRCUIT_ID")))
+        if circuit_id is None:
+            continue
+        summary = _row_get(row, "SERVICE_SUMMARY") or ""
+        out.append(
+            _DetectedAnomaly(
+                anomaly_type="UNCONTRACTED_SERVICE",
+                severity=_SEVERITY_MEDIUM,
+                description=(
+                    f"Circuit {circuit_id} ({summary[:60]}) is in vendor inventory "
+                    f"but has no matching Service Order"
+                ),
+                invoice_amount=None,
+                expected_amount=_to_optional_decimal(_row_get(row, "MRC")),
+                delta_pct=None,
+                detection_method=_DETECTION_RULE,
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Rule 10: MISSING_CONTRACTED_CHARGE (in SA_ORDER_SERVICE but not billed)
+# ---------------------------------------------------------------------------
+
+
+def _check_missing_contracted_charge(
+    session: Session, charges: list[_ChargeRow], vendor_name: str,
+    target_snapshot: Any = None,
+) -> list[_DetectedAnomaly]:
+    """Flag SA_ORDER_SERVICE entries with MRC > 0 that are not billed on this invoice."""
+    billed_circuits = {
+        circuit
+        for c in charges
+        if c.circuit_id
+        and _is_billable_charge(c)
+        for circuit in [_normalize_circuit_id(c.circuit_id)]
+        if circuit is not None
+    }
+
+    # Get contracted services for this vendor from SA tables
+    sof_rows = session.sql(
+        "SELECT os.SERVICE_SEQUENCE, so.SO_ID, os.PRODUCT_TYPE, os.MRC, "
+        "  loc.RAW_ADDRESS, os.BANDWIDTH_MBPS "
+        "FROM SA_ORDER_SERVICE os "
+        "JOIN SA_SERVICE_ORDER so ON so.SO_ID = os.SO_ID "
+        "JOIN SA_LOCATION loc ON loc.LOCATION_ID = os.LOCATION_A_ID "
+        "WHERE so.PROVIDER = ? AND so.STATUS = 'active' AND os.MRC > 0",
+        params=[vendor_name],
+    ).collect()
+
+    # Prefetch inventory circuits for this vendor to avoid N+1 queries; active
+    # status is evaluated after latest-snapshot selection below.
+    mc_query = (
+        "SELECT CIRCUIT_ID, A_LOCATION_ADDRESS, STATUS, SNAPSHOT_DATE "
+        "FROM VENDOR_INVENTORY.SERVICE_INVENTORY "
+        "WHERE VENDOR = ?"
+    )
+    mc_params = [vendor_name]
+    if target_snapshot is not None:
+        mc_query += " AND DATE_TRUNC('MONTH', SNAPSHOT_DATE) = DATE_TRUNC('MONTH', TRY_TO_DATE(?))"
+        mc_params.append(target_snapshot)
+    all_inv_rows = session.sql(mc_query, params=mc_params).collect()
+
+    # Build lookup by normalized location prefix (multiple circuits per location)
+    inv_by_loc: dict[str, list[str]] = {}
+    for inv_row in _latest_inventory_rows_by_circuit(all_inv_rows):
+        if str(_row_get(inv_row, "STATUS") or "").strip().casefold() != "active":
+            continue
+        inv_loc = (str(_row_get(inv_row, "A_LOCATION_ADDRESS") or "")).strip().lower()[:20]
+        circuit_id = _normalize_circuit_id(str(_row_get(inv_row, "CIRCUIT_ID")))
+        if circuit_id is not None:
+            inv_by_loc.setdefault(inv_loc, []).append(circuit_id)
+
+    # For each contracted service, check if any billed circuit matches by location
+    out: list[_DetectedAnomaly] = []
+    for row in sof_rows:
+        so_id = str(_row_get(row, "SO_ID"))
+        seq = _row_get(row, "SERVICE_SEQUENCE")
+        product = _row_get(row, "PRODUCT_TYPE") or ""
+        mrc = _to_optional_decimal(_row_get(row, "MRC"))
+        loc = _row_get(row, "RAW_ADDRESS") or ""
+        bw = _row_get(row, "BANDWIDTH_MBPS")
+        bw_str = f"{bw}Mbps" if bw else ""
+
+        # Match by location prefix against prefetched inventory (symmetric check)
+        loc_prefix = loc.strip().lower()[:20]
+        matched_circuits: list[str] = []
+        for inv_loc_key, inv_cids in inv_by_loc.items():
+            if loc_prefix and (loc_prefix in inv_loc_key or inv_loc_key in loc_prefix):
+                matched_circuits.extend(inv_cids)
+
+        if any(cid in billed_circuits for cid in matched_circuits):
+            continue  # This contracted service IS billed
+        # If no inventory match or not billed, flag it
+        out.append(
+            _DetectedAnomaly(
+                anomaly_type="MISSING_CONTRACTED_CHARGE",
+                severity=_SEVERITY_MEDIUM,
+                description=(
+                    f"SO {so_id} seq {seq}: {product} {bw_str} ${mrc}/mo "
+                    f"at {loc[:50]} -- not billed on this invoice"
+                ),
+                invoice_amount=Decimal("0"),
+                expected_amount=mrc,
+                delta_pct=None,
+                detection_method=_DETECTION_RULE,
+                so_id=so_id,
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Cortex LLM Review
+# ---------------------------------------------------------------------------
+
+
+def _fetch_inventory_excerpt(session: Session, circuit_id: str | None, target_snapshot: Any = None) -> str:
+    if not circuit_id:
+        return ""
+    canonical_circuit_id = _normalize_circuit_id(circuit_id)
+    if canonical_circuit_id is None:
+        return ""
+    fie_query = (
+        "SELECT CIRCUIT_ID, MRC, SERVICE_SPEED_MBPS, SERVICE_TYPE, STATUS, AB_NUMBER "
+        "FROM VENDOR_INVENTORY.SERVICE_INVENTORY "
+        "WHERE REGEXP_REPLACE(UPPER(CIRCUIT_ID), '[^0-9A-Z]', '') = ?"
+    )
+    fie_params: list[Any] = [canonical_circuit_id]
+    if target_snapshot is not None:
+        fie_query += " AND DATE_TRUNC('MONTH', SNAPSHOT_DATE) = DATE_TRUNC('MONTH', TRY_TO_DATE(?))"
+        fie_params.append(target_snapshot)
+    fie_query += " ORDER BY SNAPSHOT_DATE DESC LIMIT 1"
+    rows = session.sql(fie_query, params=fie_params).collect()
+    if not rows:
+        return ""
+    row = rows[0]
+    return (
+        f"Circuit {_row_get(row, 'CIRCUIT_ID')} MRC=${_row_get(row, 'MRC')} "
+        f"speed={_row_get(row, 'SERVICE_SPEED_MBPS')}Mbps "
+        f"type={_row_get(row, 'SERVICE_TYPE')} status={_row_get(row, 'STATUS')} "
+        f"account={_row_get(row, 'AB_NUMBER')}"
+    )
+
+
+def _call_cortex_for_variance(
+    session: Session,
+    *,
+    contract_excerpt: str,
+    invoice_excerpt: str,
+) -> dict[str, Any]:
+    prompt = _LLM_PROMPT.replace("{contract_excerpt}", contract_excerpt).replace(
+        "{invoice_excerpt}", invoice_excerpt
+    )
+    rows = session.sql(
+        "SELECT SNOWFLAKE.CORTEX.COMPLETE(?, ?) AS RESPONSE",
+        params=[_CORTEX_MODEL, prompt],
+    ).collect()
+    if not rows:
+        return {"legitimate": False, "reasoning": "no cortex response", "severity": _SEVERITY_MEDIUM}
+    raw = str(_row_get(rows[0], "RESPONSE")).strip()
+    if raw.startswith("```"):
+        raw = raw[3:]
+        if raw.lower().startswith("json"):
+            raw = raw[4:]
+        raw = raw.rsplit("```", 1)[0]
+    try:
+        parsed = json.loads(raw.strip())
+    except json.JSONDecodeError:
+        return {
+            "legitimate": False,
+            "reasoning": f"unparseable cortex response: {raw[:200]}",
+            "severity": _SEVERITY_MEDIUM,
+        }
+    if not isinstance(parsed, dict):
+        return {
+            "legitimate": False,
+            "reasoning": f"cortex returned non-dict JSON: {str(parsed)[:200]}",
+            "severity": _SEVERITY_MEDIUM,
+        }
+    return parsed
+
+
+def _llm_review_price_variances(
+    session: Session,
+    price_variances: list[_DetectedAnomaly],
+    charges_by_id: dict[str, _ChargeRow],
+    target_snapshot: Any = None,
+) -> list[_DetectedAnomaly]:
+    out: list[_DetectedAnomaly] = []
+    for variance in price_variances:
+        charge = charges_by_id.get(variance.source_charge_id or "")
+        if charge is None:
+            continue
+        contract_excerpt = _fetch_inventory_excerpt(
+            session,
+            charge.circuit_id,
+            target_snapshot=_charge_target_snapshot(charge, target_snapshot),
+        )
+        invoice_excerpt = (
+            f"circuit={charge.circuit_id} description={charge.description} "
+            f"invoiced=${charge.invoiced_amount} vendor_mrc=${charge.contracted_amount} "
+            f"delta_pct={charge.delta_pct}"
+        )
+        result = _call_cortex_for_variance(
+            session,
+            contract_excerpt=contract_excerpt,
+            invoice_excerpt=invoice_excerpt,
+        )
+        severity = str(result.get("severity") or _SEVERITY_MEDIUM).lower()
+        if severity not in {_SEVERITY_LOW, _SEVERITY_MEDIUM, _SEVERITY_HIGH, _SEVERITY_CRITICAL}:
+            severity = _SEVERITY_MEDIUM
+        out.append(
+            _DetectedAnomaly(
+                anomaly_type="PRICE_VARIANCE",
+                severity=severity,
+                description=(
+                    f"LLM review of circuit {charge.circuit_id}: "
+                    f"legitimate={result.get('legitimate')}; "
+                    f"{str(result.get('reasoning') or '')[:280]}"
+                ),
+                invoice_amount=charge.invoiced_amount,
+                expected_amount=charge.contracted_amount,
+                delta_pct=charge.delta_pct,
+                detection_method=_DETECTION_LLM,
+                so_id=charge.so_id,
+                cortex_reasoning=result,
+                source_charge_id=charge.charge_id,
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Invoice status computation
+# ---------------------------------------------------------------------------
+
+
+def _compute_invoice_status(
+    by_severity: dict[str, int],
+    invoice_total: Decimal,
+    total_anomalies: int,
+) -> str:
+    if total_anomalies == 0:
+        return _INVOICE_STATUS_PASS
+    if by_severity.get(_SEVERITY_CRITICAL, 0) > 0:
+        return _INVOICE_STATUS_FAIL
+    if invoice_total > _INVOICE_APPROVAL_THRESHOLD:
+        return _INVOICE_STATUS_FAIL
+    return _INVOICE_STATUS_WARNING
+
+
+def _money_string(value: Decimal) -> str:
+    return str(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _summary_key(anomaly: _DetectedAnomaly) -> tuple[str, str | None, str | None, str]:
+    if anomaly.source_charge_id:
+        return ("source_charge", anomaly.source_charge_id, None, "")
+    return (
+        anomaly.anomaly_type,
+        anomaly.source_charge_id,
+        anomaly.so_id,
+        anomaly.description,
+    )
+
+
+def _unique_review_cases(anomalies: list[_DetectedAnomaly]) -> list[_DetectedAnomaly]:
+    seen: set[tuple[str, str | None, str | None, str]] = set()
+    unique: list[_DetectedAnomaly] = []
+    for anomaly in anomalies:
+        key = _summary_key(anomaly)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(anomaly)
+    return unique
+
+
+def _financial_exposure(anomaly: _DetectedAnomaly) -> tuple[Decimal, Decimal]:
+    """Return (overcharge, underbilling) exposure without double-counting direction."""
+    zero = Decimal("0")
+    if anomaly.anomaly_type == "PRICE_VARIANCE":
+        if anomaly.invoice_amount is None or anomaly.expected_amount is None:
+            return zero, zero
+        delta = anomaly.invoice_amount - anomaly.expected_amount
+        return max(delta, zero), max(-delta, zero)
+    if anomaly.anomaly_type in {
+        "PHANTOM_BILLING",
+        "DISCONNECTED_BILLING",
+        "duplicate_circuit_on_invoice",
+    }:
+        return max(anomaly.invoice_amount or zero, zero), zero
+    if anomaly.anomaly_type in {"MISSING_BILLING", "MISSING_CONTRACTED_CHARGE"}:
+        return zero, max(anomaly.expected_amount or zero, zero)
+    return zero, zero
+
+
+def _financial_impact(anomaly: _DetectedAnomaly) -> Decimal:
+    """Return only positive overcharge exposure for compatibility with older callers."""
+    return _financial_exposure(anomaly)[0]
+
+
+def _review_case_exposures(
+    anomalies: list[_DetectedAnomaly],
+) -> dict[tuple[str, str | None, str | None, str], tuple[Decimal, Decimal]]:
+    exposures: dict[tuple[str, str | None, str | None, str], tuple[Decimal, Decimal]] = {}
+    for anomaly in anomalies:
+        key = _summary_key(anomaly)
+        overcharge, underbilling = _financial_exposure(anomaly)
+        previous_overcharge, previous_underbilling = exposures.get(key, (Decimal("0"), Decimal("0")))
+        exposures[key] = (
+            max(previous_overcharge, overcharge),
+            max(previous_underbilling, underbilling),
+        )
+    return exposures
+
+
+def _build_finance_summary(
+    invoice_id: str,
+    invoice_total: Decimal,
+    charges: list[_ChargeRow],
+    anomalies: list[_DetectedAnomaly],
+) -> dict[str, Any]:
+    case_exposures = _review_case_exposures(anomalies)
+    impact = sum((exposure[0] for exposure in case_exposures.values()), Decimal("0"))
+    underbilling = sum((exposure[1] for exposure in case_exposures.values()), Decimal("0"))
+    line_count = sum(1 for charge in charges if _is_reviewable_charge(charge))
+    case_count = len(case_exposures)
+    reduction_count = max(line_count - case_count, 0)
+    reduction_percent = (
+        (Decimal(reduction_count) * Decimal("100") / Decimal(line_count)).quantize(Decimal("0.01"))
+        if line_count
+        else Decimal("0.00")
+    )
+    charge_word = "charge" if line_count == 1 else "charges"
+    exception_word = "exception" if case_count == 1 else "exceptions"
+    attention_verb = "requires" if case_count == 1 else "require"
+    return {
+        "invoice_id": invoice_id,
+        "currency": "USD",
+        "invoice_total": _money_string(invoice_total),
+        "line_items_analyzed": line_count,
+        "anomalies_detected": case_count,
+        "potential_financial_impact": _money_string(impact),
+        "potential_underbilling": _money_string(underbilling),
+        "review_population_before": line_count,
+        "review_population_after": case_count,
+        "review_population_reduction_count": reduction_count,
+        "review_population_reduction_percent": str(reduction_percent),
+        "review_population_reduction_statement": (
+            f"Instead of asking Finance to review {line_count} {charge_word}, "
+            f"we've reduced the review population to {case_count} {exception_word} "
+            f"that actually {attention_verb} attention."
+        ),
+    }
+
+
+def _update_invoice_anomaly_status(
+    session: Session, invoice_id: str, status: str
+) -> None:
+    """Write anomaly_status back to LLM_INVOICE_EXTRACT."""
+    session.sql(
+        "UPDATE INVOICE_EXTRACT_SCHEMA.LLM_INVOICE_EXTRACT "
+        "SET anomaly_status = ?, updated_at = CURRENT_TIMESTAMP() "
+        "WHERE invoice_id = ?",
+        params=[status, invoice_id],
+    ).collect()
+
+
+# ---------------------------------------------------------------------------
+# Anomaly persistence
+# ---------------------------------------------------------------------------
+
+
+def _cortex_reasoning_json(reasoning: dict[str, Any] | None) -> str | None:
+    if reasoning is None:
+        return None
+    return json.dumps(reasoning)
+
+
+def _stable_anomaly_id(invoice_id: str, anomaly: _DetectedAnomaly) -> str:
+    """Keep deterministic identity scoped to duplicate-circuit findings."""
+    if anomaly.anomaly_type != "duplicate_circuit_on_invoice":
+        return str(uuid.uuid4())
+    identity = "\x1f".join(
+        (
+            invoice_id,
+            anomaly.anomaly_type,
+            anomaly.detection_method,
+            str(anomaly.source_charge_id),
+        )
+    )
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, identity))
+
+
+def _insert_anomaly_id(session: Session, invoice_id: str, anomaly: _DetectedAnomaly) -> str:
+    candidate_id = _stable_anomaly_id(invoice_id, anomaly)
+    if anomaly.anomaly_type != "duplicate_circuit_on_invoice":
+        return candidate_id
+    natural_key_match = session.sql(
+        "SELECT anomaly_id FROM ANOMALIES WHERE invoice_id = ? "
+        "AND anomaly_type = ? AND detection_method = ? "
+        "AND charge_id IS NOT DISTINCT FROM ? LIMIT 1",
+        params=[
+            invoice_id,
+            anomaly.anomaly_type,
+            anomaly.detection_method,
+            anomaly.source_charge_id,
+        ],
+    ).collect()
+    if natural_key_match:
+        return str(natural_key_match[0]["ANOMALY_ID"])
+    existing = session.sql(
+        "SELECT anomaly_id FROM ANOMALIES WHERE anomaly_id = ? LIMIT 1",
+        params=[candidate_id],
+    ).collect()
+    return str(uuid.uuid4()) if existing else candidate_id
+
+
+def _insert_anomaly(session: Session, invoice_id: str, anomaly: _DetectedAnomaly) -> None:
+    anomaly_id = _insert_anomaly_id(session, invoice_id, anomaly)
+    session.sql(
+        "MERGE INTO ANOMALIES AS target "
+        "USING (SELECT ? AS anomaly_id, ? AS invoice_id, ? AS so_id, ? AS contract_id, "
+        "? AS charge_id, ? AS anomaly_type, ? AS severity, ? AS description, "
+        "TRY_TO_DECIMAL(TO_VARCHAR(?), 12, 4) AS invoice_amount, "
+        "TRY_TO_DECIMAL(TO_VARCHAR(?), 12, 4) AS expected_amount, "
+        "TRY_TO_DECIMAL(TO_VARCHAR(?), 8, 4) AS delta_pct, "
+        "? AS detection_method, TRY_PARSE_JSON(?) AS cortex_reasoning, ? AS status) AS source "
+        "ON (source.anomaly_type = 'duplicate_circuit_on_invoice' "
+        "AND target.invoice_id = source.invoice_id "
+        "AND target.anomaly_type = source.anomaly_type "
+        "AND target.detection_method = source.detection_method "
+        "AND target.charge_id IS NOT DISTINCT FROM source.charge_id) "
+        "OR (source.anomaly_type <> 'duplicate_circuit_on_invoice' "
+        "AND target.anomaly_id = source.anomaly_id "
+        "AND target.invoice_id = source.invoice_id "
+        "AND target.anomaly_type = source.anomaly_type "
+        "AND target.detection_method = source.detection_method "
+        "AND target.charge_id IS NOT DISTINCT FROM source.charge_id) "
+        "WHEN MATCHED THEN UPDATE SET "
+        "target.so_id = source.so_id, target.contract_id = source.contract_id, "
+        "target.charge_id = source.charge_id, target.anomaly_type = source.anomaly_type, "
+        "target.severity = source.severity, target.description = source.description, "
+        "target.invoice_amount = source.invoice_amount, target.expected_amount = source.expected_amount, "
+        "target.delta_pct = source.delta_pct, target.detection_method = source.detection_method, "
+        "target.cortex_reasoning = source.cortex_reasoning, target.updated_at = CURRENT_TIMESTAMP() "
+        "WHEN NOT MATCHED THEN INSERT ("
+        "anomaly_id, invoice_id, so_id, contract_id, charge_id, anomaly_type, severity, description, "
+        "invoice_amount, expected_amount, delta_pct, detection_method, cortex_reasoning, status"
+        ") VALUES (source.anomaly_id, source.invoice_id, source.so_id, source.contract_id, "
+        "source.charge_id, source.anomaly_type, source.severity, source.description, "
+        "source.invoice_amount, source.expected_amount, source.delta_pct, source.detection_method, "
+        "source.cortex_reasoning, source.status)",
+        params=[
+            anomaly_id,
+            invoice_id,
+            anomaly.so_id,
+            anomaly.contract_id,
+            anomaly.source_charge_id,
+            anomaly.anomaly_type,
+            anomaly.severity,
+            anomaly.description,
+            str(anomaly.invoice_amount) if anomaly.invoice_amount is not None else None,
+            str(anomaly.expected_amount) if anomaly.expected_amount is not None else None,
+            str(anomaly.delta_pct) if anomaly.delta_pct is not None else None,
+            anomaly.detection_method,
+            _cortex_reasoning_json(anomaly.cortex_reasoning),
+            _STATUS_OPEN,
+        ],
+    ).collect()
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def handler(session: Session, invoice_id: str) -> str:
+    started = time.perf_counter()
+    _log("detect_anomalies.start", invoice_id=invoice_id, phase="begin")
+
+    invoice = _ensure_invoice_exists(session, invoice_id)
+    vendor_name = invoice.get("vendor_name")
+    # Compute target snapshot from invoice_date for inventory filtering.
+    # Falls back to billing_period_start when invoice_date is not available.
+    invoice_date = invoice.get("invoice_date")
+    snapshot_basis = invoice_date or invoice.get("period_start")
+    target_snapshot = None
+    if snapshot_basis:
+        ts_rows = session.sql(
+            "SELECT DATE_TRUNC('MONTH', TRY_TO_DATE(?)) AS TS",
+            params=[str(snapshot_basis)],
+        ).collect()
+        if ts_rows:
+            target_snapshot = _row_get(ts_rows[0], "TS")
+    _log(
+        "detect_anomalies.snapshot",
+        invoice_id=invoice_id,
+        invoice_date=invoice_date,
+        snapshot_basis=snapshot_basis,
+        target_snapshot=target_snapshot,
+    )
+    if not vendor_name:
+        raise ValueError(
+            f"invoice_id={invoice_id} has no vendor_name in LLM_INVOICE_EXTRACT; "
+            "cannot run vendor-scoped anomaly rules"
+        )
+
+    charges = _fetch_charges(session, invoice_id)
+    charges_by_id = {c.charge_id: c for c in charges}
+
+    rule_anomalies: list[_DetectedAnomaly] = []
+
+    # Rules 1-8: charge-level checks
+    rule_anomalies.extend(_check_price_variance(charges))
+    rule_anomalies.extend(_check_phantom_billing(charges))
+    rule_anomalies.extend(_check_disconnected_billing(session, charges, target_snapshot=target_snapshot))
+    rule_anomalies.extend(_check_missing_billing(
+        session, invoice_id, charges, vendor_name,
+        target_snapshot=target_snapshot,
+    ))
+    rule_anomalies.extend(_check_bandwidth_mismatch(charges))
+    rule_anomalies.extend(_check_duplicate_circuit_on_invoice(charges))
+    rule_anomalies.extend(_check_incorrect_mapping(
+        session, charges, target_snapshot=target_snapshot,
+    ))
+    rule_anomalies.extend(_check_unknown_credit(charges))
+
+    # Rules 9-10: contract-level checks (require SOF data)
+    rule_anomalies.extend(_check_uncontracted_service(
+        session, vendor_name, target_snapshot=target_snapshot,
+    ))
+    rule_anomalies.extend(_check_missing_contracted_charge(
+        session, charges, vendor_name, target_snapshot=target_snapshot,
+    ))
+
+    # Rule 11: Cortex LLM review of price variances (capped at top 10 by magnitude)
+    price_variances = [a for a in rule_anomalies if a.anomaly_type == "PRICE_VARIANCE"]
+    price_variances.sort(key=lambda a: abs(a.delta_pct or Decimal("0")), reverse=True)
+    llm_anomalies = _llm_review_price_variances(
+        session, price_variances[:10], charges_by_id,
+        target_snapshot=target_snapshot,
+    )
+    all_anomalies = rule_anomalies + llm_anomalies
+
+    counters = _RunCounters()
+    written = 0
+    invoice_total = invoice.get("total_amount") or Decimal("0")
+    session.sql(
+        "UPDATE INVOICE_EXTRACT_SCHEMA.LLM_INVOICE_EXTRACT "
+        "SET updated_at = CURRENT_TIMESTAMP() WHERE invoice_id = ?",
+        params=[invoice_id],
+    ).collect()
+    session.sql(
+        "DELETE FROM ANOMALIES "
+        "WHERE invoice_id = ? AND detection_method IN (?, ?) "
+        "AND UPPER(COALESCE(anomaly_type, '')) NOT IN "
+        "('DUPLICATE_CIRCUIT_ON_INVOICE', 'DUPLICATE_BILLING')",
+        params=[invoice_id, _DETECTION_RULE, _DETECTION_LLM],
+    ).collect()
+    for anomaly in all_anomalies:
+        _insert_anomaly(session, invoice_id, anomaly)
+        counters.record(anomaly)
+        written += 1
+
+    invoice_status = _compute_invoice_status(counters.by_severity, invoice_total, written)
+    _update_invoice_anomaly_status(session, invoice_id, invoice_status)
+
+    _log(
+        "detect_anomalies.done",
+        invoice_id=invoice_id,
+        anomalies_written=written,
+        by_type=counters.by_type,
+        by_severity=counters.by_severity,
+        invoice_status=invoice_status,
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        phase="end",
+    )
+
+    return json.dumps(
+        {
+            "invoice_id": invoice_id,
+            "anomalies_written": written,
+            "by_type": counters.by_type,
+            "by_severity": counters.by_severity,
+            "invoice_status": invoice_status,
+            "finance_summary": _build_finance_summary(
+                invoice_id,
+                invoice_total,
+                charges,
+                all_anomalies,
+            ),
+        }
+    )
+$$;
+GRANT USAGE ON PROCEDURE sp_detect_anomalies(VARCHAR) TO ROLE {{ etl_role }};

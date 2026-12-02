@@ -1,0 +1,1091 @@
+name: 2. Terraform Deploy
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "infra/terraform/**/*.tf"
+      - "infra/terraform/**/*.tfvars"
+      - "infra/terraform/shared.tfvars"
+      - "infra/terraform/backend-config/**"
+      - ".github/workflows/terraform_apply.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy
+        required: true
+        type: choice
+        options:
+          - dev
+          - stage
+          - prod
+      plan_only:
+        description: Run plan only (skip apply)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  TERRAFORM_VERSION: 1.11.4
+  DEV_SUBSCRIPTION_ID: ${{ vars.AZURE_DEV_SUBSCRIPTION_ID }}
+  STAGE_SUBSCRIPTION_ID: ${{ vars.AZURE_STAGE_SUBSCRIPTION_ID }}
+  PROD_SUBSCRIPTION_ID: ${{ vars.AZURE_PROD_SUBSCRIPTION_ID }}
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  detect-environments:
+    name: Determine Environments
+    runs-on: ubuntu-latest
+    outputs:
+      environments: ${{ steps.detect.outputs.environments }}
+      plan_only: ${{ steps.detect.outputs.plan_only }}
+      should_run: ${{ steps.detect.outputs.should_run }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          fetch-depth: 0
+
+      - name: Detect environments
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ENV_JSON=$(jq -cn --arg env "${{ inputs.environment }}" '[ $env ]')
+            echo "environments=$ENV_JSON" >> "$GITHUB_OUTPUT"
+            echo "plan_only=${{ inputs.plan_only }}" >> "$GITHUB_OUTPUT"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "Manual target environments: $ENV_JSON"
+            exit 0
+          fi
+
+          CHANGED_FILES=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }})
+          echo "Changed files:" && echo "$CHANGED_FILES"
+
+          ENV_SET='[]'
+
+          if echo "$CHANGED_FILES" | grep -qE '^infra/terraform/modules/|^infra/terraform/shared\.tfvars$|^infra/terraform/backend-config/dev\.backend\.hcl$|^infra/terraform/environments/dev/'; then
+            ENV_SET=$(echo "$ENV_SET" | jq -c '. += ["dev"]')
+          fi
+
+          if echo "$CHANGED_FILES" | grep -qE '^infra/terraform/environments/stage/|^infra/terraform/backend-config/stage\.backend\.hcl$'; then
+            ENV_SET=$(echo "$ENV_SET" | jq -c '. += ["stage"]')
+          fi
+
+          if echo "$CHANGED_FILES" | grep -qE '^infra/terraform/environments/prod/|^infra/terraform/backend-config/prod\.backend\.hcl$'; then
+            ENV_SET=$(echo "$ENV_SET" | jq -c '. += ["prod"]')
+          fi
+
+          if echo "$CHANGED_FILES" | grep -qE '^infra/terraform/modules/|^infra/terraform/shared\.tfvars$'; then
+            if ! echo "$ENV_SET" | jq -e '. | contains(["stage"])' > /dev/null; then
+              ENV_SET=$(echo "$ENV_SET" | jq -c '. += ["stage"]')
+            fi
+            if ! echo "$ENV_SET" | jq -e '. | contains(["prod"])' > /dev/null; then
+              ENV_SET=$(echo "$ENV_SET" | jq -c '. += ["prod"]')
+            fi
+          fi
+
+          echo "environments=$ENV_SET" >> "$GITHUB_OUTPUT"
+          echo "plan_only=false" >> "$GITHUB_OUTPUT"
+
+          if [ "$ENV_SET" = "[]" ]; then
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "Detected environments: $ENV_SET"
+
+  # ============================================================================
+  # DEV ENVIRONMENT
+  # ============================================================================
+
+  terraform-plan-dev:
+    name: 1. Dev - Terraform Plan
+    needs: detect-environments
+    if: |
+      needs.detect-environments.outputs.should_run == 'true'
+      && contains(fromJSON(needs.detect-environments.outputs.environments), 'dev')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra/terraform/environments/dev
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.DEV_SUBSCRIPTION_ID }}
+
+      - name: Set ARM environment variables
+        run: |
+          echo "ARM_CLIENT_ID=${{ vars.AZURE_CLIENT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_SUBSCRIPTION_ID=${{ env.DEV_SUBSCRIPTION_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_TENANT_ID=${{ vars.AZURE_TENANT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_USE_OIDC=true" >> "$GITHUB_ENV"
+
+      - name: Check Terraform state lock (read-only)
+        shell: bash
+        run: |
+          LEASE=$(az storage blob show \
+            --account-name ${{ vars.TFSTATE_STORAGE_ACCOUNT }} \
+            --container-name tfstate-dev \
+            --blob-name "service-agreements/dev/terraform.tfstate" \
+            --auth-mode login \
+            --query "properties.lease.state" -o tsv 2>/dev/null || echo "unknown")
+          echo "State lease: $LEASE"
+          if [ "$LEASE" = "leased" ]; then
+            echo "::warning::State is locked -- a concurrent apply may be running. Plan will attempt with -lock-timeout=5m."
+          fi
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform Init
+        run: terraform init -backend-config=../../backend-config/dev.backend.hcl
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        continue-on-error: true
+        run: |
+          set +e
+          terraform plan -input=false -refresh=true -var-file=../../shared.tfvars -out=tfplan -no-color -lock-timeout=5m > plan_output.txt 2>&1
+          PLAN_EXIT=$?
+          set -e
+          if grep -q "Error acquiring the state lock" plan_output.txt 2>/dev/null; then
+            echo "::error::Terraform state is locked. A previous run may not have completed cleanly. Check the Azure backend for a stale lock and run 'terraform force-unlock <LOCK_ID>'."
+          fi
+          cat plan_output.txt
+          exit $PLAN_EXIT
+
+      - name: Post plan summary
+        if: always()
+        env:
+          ENV_NAME: dev
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+        run: |
+          PLAN_OUTPUT=$(cat plan_output.txt 2>/dev/null || echo "no plan output captured")
+
+          EXECUTION_PLAN_START=$(echo "$PLAN_OUTPUT" | grep -n "Terraform used the selected providers to generate the following execution" | head -1 | cut -d: -f1 || true)
+          if [ -n "$EXECUTION_PLAN_START" ]; then
+            FILTERED_PLAN=$(tail -n +${EXECUTION_PLAN_START} plan_output.txt)
+          else
+            FILTERED_PLAN="$PLAN_OUTPUT"
+          fi
+
+          MAX_SUMMARY_LINES=400
+          TOTAL_LINES=$(printf '%s\n' "$FILTERED_PLAN" | wc -l)
+          if [ "$TOTAL_LINES" -gt "$MAX_SUMMARY_LINES" ]; then
+            DROPPED=$((TOTAL_LINES - MAX_SUMMARY_LINES))
+            FILTERED_PLAN_TAIL=$(printf '%s\n' "$FILTERED_PLAN" | tail -n "$MAX_SUMMARY_LINES")
+            FILTERED_PLAN=$(printf '... [truncated %d earlier lines - see workflow logs and tfplan artifact for full output] ...\n%s\n' "$DROPPED" "$FILTERED_PLAN_TAIL")
+          fi
+
+          ADD_COUNT=$(echo "$PLAN_OUTPUT" | grep -o 'Plan: [0-9]* to add' | grep -o '[0-9]*' | head -1 || echo "0")
+          CHANGE_COUNT=$(echo "$PLAN_OUTPUT" | grep -o '[0-9]* to change' | grep -o '[0-9]*' | head -1 || echo "0")
+          DESTROY_COUNT=$(echo "$PLAN_OUTPUT" | grep -o '[0-9]* to destroy' | grep -o '[0-9]*' | head -1 || echo "0")
+
+          if [ "$PLAN_OUTCOME" = "success" ]; then
+            STATUS_EMOJI="[OK]"; STATUS_TEXT="**SUCCESS**"
+          else
+            STATUS_EMOJI="[FAIL]"; STATUS_TEXT="**FAILED**"
+          fi
+
+          if [ "$ADD_COUNT" = "0" ] && [ "$CHANGE_COUNT" = "0" ] && [ "$DESTROY_COUNT" = "0" ]; then
+            HAS_CHANGES=false
+          else
+            HAS_CHANGES=true
+          fi
+
+          {
+            echo "## ${STATUS_EMOJI} Terraform Plan - \`${ENV_NAME}\` Environment"
+            echo ""
+            echo "###  Plan Status"
+            echo "${STATUS_TEXT}"
+            echo ""
+            echo "###  Changes Summary"
+            if [ "$HAS_CHANGES" = true ]; then
+              echo ""
+              echo "| Action | Count |"
+              echo "|--------|-------|"
+              echo "|  Add | ${ADD_COUNT} |"
+              echo "|  Change | ${CHANGE_COUNT} |"
+              echo "|  Destroy | ${DESTROY_COUNT} |"
+            else
+              echo ""
+              echo ">  **No changes detected** - Infrastructure is up to date."
+            fi
+            echo ""
+            echo "<details><summary><b> View Terraform Execution Plan</b></summary>"
+            echo ""
+            echo '```terraform'
+            echo "$FILTERED_PLAN"
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "---"
+            echo ""
+            echo "<details><summary> Metadata</summary>"
+            echo ""
+            echo "| Property | Value |"
+            echo "|----------|-------|"
+            echo "| **Environment** | \`${ENV_NAME}\` |"
+            echo "| **Pusher** | @${{ github.actor }} |"
+            echo "| **Action** | \`${{ github.event_name }}\` |"
+            echo "| **Workflow** | \`${{ github.workflow }}\` |"
+            echo "| **Terraform Version** | \`${{ env.TERRAFORM_VERSION }}\` |"
+            echo "| **Commit** | \`${{ github.sha }}\` |"
+            echo ""
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload plan artifact
+        if: steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          if-no-files-found: error
+          name: tfplan-dev-${{ github.run_id }}
+          path: infra/terraform/environments/dev/tfplan
+          retention-days: 1
+
+      - name: Fail if plan failed
+        if: steps.plan.outcome == 'failure'
+        run: |
+          echo "::error::Terraform plan failed for dev - see step summary"
+          exit 1
+
+  terraform-apply-dev:
+    name: 1. Dev - Terraform Apply
+    needs:
+      - detect-environments
+      - terraform-plan-dev
+    if: needs.detect-environments.outputs.plan_only != 'true'
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra/terraform/environments/dev
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.DEV_SUBSCRIPTION_ID }}
+
+      - name: Set ARM environment variables
+        run: |
+          echo "ARM_CLIENT_ID=${{ vars.AZURE_CLIENT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_SUBSCRIPTION_ID=${{ env.DEV_SUBSCRIPTION_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_TENANT_ID=${{ vars.AZURE_TENANT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_USE_OIDC=true" >> "$GITHUB_ENV"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Break stale Terraform state lock (if any)
+        shell: bash
+        run: |
+          LEASE=$(az storage blob show \
+            --account-name ${{ vars.TFSTATE_STORAGE_ACCOUNT }} \
+            --container-name tfstate-dev \
+            --blob-name "service-agreements/dev/terraform.tfstate" \
+            --auth-mode login \
+            --query "properties.lease.state" -o tsv 2>/dev/null || echo "unknown")
+          if [ "$LEASE" = "leased" ]; then
+            LAST_MOD=$(az storage blob show \
+              --account-name ${{ vars.TFSTATE_STORAGE_ACCOUNT }} \
+              --container-name tfstate-dev \
+              --blob-name "service-agreements/dev/terraform.tfstate" \
+              --auth-mode login \
+              --query "properties.lastModified" -o tsv 2>/dev/null || echo "")
+            AGE=$(( $(date +%s) - $(date -d "$LAST_MOD" +%s 2>/dev/null || echo $(date +%s)) ))
+            if [ "$AGE" -gt 900 ]; then
+              echo "::warning::Lock held for ${AGE}s (>15 min)  considered stale. Breaking lease."
+              az storage blob lease break \
+                --account-name ${{ vars.TFSTATE_STORAGE_ACCOUNT }} \
+                --container-name tfstate-dev \
+                --blob-name "service-agreements/dev/terraform.tfstate" \
+                --auth-mode login
+              echo "Lock released."
+            else
+              echo "::notice::Lock held for ${AGE}s  may be an active apply. Proceeding; -lock-timeout will handle contention."
+            fi
+          else
+            echo "No active lock. Lease state: $LEASE"
+          fi
+
+      - name: Terraform Init
+        run: terraform init -backend-config=../../backend-config/dev.backend.hcl
+
+      - name: Download plan
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: tfplan-dev-${{ github.run_id }}
+          path: infra/terraform/environments/dev
+
+      - name: Terraform Apply (with retry)
+        id: apply
+        run: |
+          MAX_RETRIES=3
+          RETRY_COUNT=0
+
+          while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
+            echo "Attempt $((RETRY_COUNT + 1)) of $MAX_RETRIES"
+
+            if [ $RETRY_COUNT -eq 0 ]; then
+              PLAN_FILE="tfplan"
+            else
+              echo "Re-planning after failed attempt..."
+              if ! terraform plan -input=false -refresh=true -var-file=../../shared.tfvars -out=tfplan_retry -no-color -lock-timeout=5m > retry_plan_output.txt 2>&1; then
+                cat retry_plan_output.txt
+                echo "::error::Re-plan failed - aborting apply"
+                exit 1
+              fi
+              cat retry_plan_output.txt
+              terraform show -no-color tfplan_retry > retry_plan_show.txt 2>&1 || true
+              PLAN_FILE="tfplan_retry"
+            fi
+
+            if terraform apply -auto-approve -input=false "$PLAN_FILE"; then
+              echo "Apply succeeded on attempt $((RETRY_COUNT + 1))"
+              exit 0
+            else
+              EXIT_CODE=$?
+            fi
+
+            RETRY_COUNT=$((RETRY_COUNT + 1))
+
+            if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then
+              echo "Apply failed with exit code $EXIT_CODE. Retrying in 10 seconds..."
+              sleep 10
+            else
+              echo "::error::Apply failed after $MAX_RETRIES attempts"
+              exit $EXIT_CODE
+            fi
+          done
+
+      - name: Refresh State
+        if: steps.apply.outcome == 'success'
+        run: terraform apply -refresh-only -auto-approve -input=false -var-file=../../shared.tfvars
+
+      - name: Upload retry plan (if any)
+        if: always() && hashFiles('infra/terraform/environments/dev/retry_plan_show.txt') != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: tfplan-retry-dev-${{ github.run_id }}
+          path: |
+            infra/terraform/environments/dev/retry_plan_output.txt
+            infra/terraform/environments/dev/retry_plan_show.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Deployment summary
+        if: always()
+        env:
+          ENV_NAME: dev
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+        run: |
+          if [ "$APPLY_OUTCOME" = "success" ]; then
+            STATUS=" SUCCESS"
+          else
+            STATUS=" FAILED"
+          fi
+          {
+            echo "# Terraform Apply Summary"
+            echo ""
+            echo "| Property | Value |"
+            echo "|----------|-------|"
+            echo "| **Environment** | \`${ENV_NAME}\` |"
+            echo "| **Status** | ${STATUS} |"
+            echo "| **Commit** | \`${{ github.sha }}\` |"
+            echo "| **Actor** | @${{ github.actor }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================================
+  # STAGE ENVIRONMENT
+  # ============================================================================
+
+  terraform-plan-stage:
+    name: 2. Stage - Terraform Plan
+    needs: detect-environments
+    if: |
+      needs.detect-environments.outputs.should_run == 'true'
+      && contains(fromJSON(needs.detect-environments.outputs.environments), 'stage')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra/terraform/environments/stage
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.STAGE_SUBSCRIPTION_ID }}
+
+      - name: Set ARM environment variables
+        run: |
+          echo "ARM_CLIENT_ID=${{ vars.AZURE_CLIENT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_SUBSCRIPTION_ID=${{ env.STAGE_SUBSCRIPTION_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_TENANT_ID=${{ vars.AZURE_TENANT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_USE_OIDC=true" >> "$GITHUB_ENV"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform Init
+        run: terraform init -backend-config=../../backend-config/stage.backend.hcl
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        continue-on-error: true
+        run: |
+          set +e
+          terraform plan -input=false -refresh=true -var-file=../../shared.tfvars -out=tfplan -no-color -lock-timeout=5m > plan_output.txt 2>&1
+          PLAN_EXIT=$?
+          set -e
+          if grep -q "Error acquiring the state lock" plan_output.txt 2>/dev/null; then
+            echo "::error::Terraform state is locked. A previous run may not have completed cleanly. Check the Azure backend for a stale lock and run 'terraform force-unlock <LOCK_ID>'."
+          fi
+          cat plan_output.txt
+          exit $PLAN_EXIT
+
+      - name: Post plan summary
+        if: always()
+        env:
+          ENV_NAME: stage
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+        run: |
+          PLAN_OUTPUT=$(cat plan_output.txt 2>/dev/null || echo "no plan output captured")
+
+          EXECUTION_PLAN_START=$(echo "$PLAN_OUTPUT" | grep -n "Terraform used the selected providers to generate the following execution" | head -1 | cut -d: -f1 || true)
+          if [ -n "$EXECUTION_PLAN_START" ]; then
+            FILTERED_PLAN=$(tail -n +${EXECUTION_PLAN_START} plan_output.txt)
+          else
+            FILTERED_PLAN="$PLAN_OUTPUT"
+          fi
+
+          MAX_SUMMARY_LINES=400
+          TOTAL_LINES=$(printf '%s\n' "$FILTERED_PLAN" | wc -l)
+          if [ "$TOTAL_LINES" -gt "$MAX_SUMMARY_LINES" ]; then
+            DROPPED=$((TOTAL_LINES - MAX_SUMMARY_LINES))
+            FILTERED_PLAN_TAIL=$(printf '%s\n' "$FILTERED_PLAN" | tail -n "$MAX_SUMMARY_LINES")
+            FILTERED_PLAN=$(printf '... [truncated %d earlier lines - see workflow logs and tfplan artifact for full output] ...\n%s\n' "$DROPPED" "$FILTERED_PLAN_TAIL")
+          fi
+
+          ADD_COUNT=$(echo "$PLAN_OUTPUT" | grep -o 'Plan: [0-9]* to add' | grep -o '[0-9]*' | head -1 || echo "0")
+          CHANGE_COUNT=$(echo "$PLAN_OUTPUT" | grep -o '[0-9]* to change' | grep -o '[0-9]*' | head -1 || echo "0")
+          DESTROY_COUNT=$(echo "$PLAN_OUTPUT" | grep -o '[0-9]* to destroy' | grep -o '[0-9]*' | head -1 || echo "0")
+
+          if [ "$PLAN_OUTCOME" = "success" ]; then
+            STATUS_EMOJI="[OK]"; STATUS_TEXT="**SUCCESS**"
+          else
+            STATUS_EMOJI="[FAIL]"; STATUS_TEXT="**FAILED**"
+          fi
+
+          if [ "$ADD_COUNT" = "0" ] && [ "$CHANGE_COUNT" = "0" ] && [ "$DESTROY_COUNT" = "0" ]; then
+            HAS_CHANGES=false
+          else
+            HAS_CHANGES=true
+          fi
+
+          {
+            echo "## ${STATUS_EMOJI} Terraform Plan - \`${ENV_NAME}\` Environment"
+            echo ""
+            echo "###  Plan Status"
+            echo "${STATUS_TEXT}"
+            echo ""
+            echo "###  Changes Summary"
+            if [ "$HAS_CHANGES" = true ]; then
+              echo ""
+              echo "| Action | Count |"
+              echo "|--------|-------|"
+              echo "|  Add | ${ADD_COUNT} |"
+              echo "|  Change | ${CHANGE_COUNT} |"
+              echo "|  Destroy | ${DESTROY_COUNT} |"
+            else
+              echo ""
+              echo ">  **No changes detected** - Infrastructure is up to date."
+            fi
+            echo ""
+            echo "<details><summary><b> View Terraform Execution Plan</b></summary>"
+            echo ""
+            echo '```terraform'
+            echo "$FILTERED_PLAN"
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "---"
+            echo ""
+            echo "<details><summary> Metadata</summary>"
+            echo ""
+            echo "| Property | Value |"
+            echo "|----------|-------|"
+            echo "| **Environment** | \`${ENV_NAME}\` |"
+            echo "| **Pusher** | @${{ github.actor }} |"
+            echo "| **Action** | \`${{ github.event_name }}\` |"
+            echo "| **Workflow** | \`${{ github.workflow }}\` |"
+            echo "| **Terraform Version** | \`${{ env.TERRAFORM_VERSION }}\` |"
+            echo "| **Commit** | \`${{ github.sha }}\` |"
+            echo ""
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload plan artifact
+        if: steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          if-no-files-found: error
+          name: tfplan-stage-${{ github.run_id }}
+          path: infra/terraform/environments/stage/tfplan
+          retention-days: 1
+
+      - name: Fail if plan failed
+        if: steps.plan.outcome == 'failure'
+        run: |
+          echo "::error::Terraform plan failed for stage - see step summary"
+          exit 1
+
+  terraform-apply-stage:
+    name: 2. Stage - Terraform Apply
+    needs:
+      - detect-environments
+      - terraform-plan-stage
+    if: needs.detect-environments.outputs.plan_only != 'true'
+    runs-on: ubuntu-latest
+    environment: stage
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra/terraform/environments/stage
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.STAGE_SUBSCRIPTION_ID }}
+
+      - name: Set ARM environment variables
+        run: |
+          echo "ARM_CLIENT_ID=${{ vars.AZURE_CLIENT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_SUBSCRIPTION_ID=${{ env.STAGE_SUBSCRIPTION_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_TENANT_ID=${{ vars.AZURE_TENANT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_USE_OIDC=true" >> "$GITHUB_ENV"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Break stale Terraform state lock (if any)
+        shell: bash
+        run: |
+          LEASE=$(az storage blob show \
+            --account-name ${{ vars.TFSTATE_STORAGE_ACCOUNT }} \
+            --container-name tfstate-stage \
+            --blob-name "service-agreements/stage/terraform.tfstate" \
+            --auth-mode login \
+            --query "properties.lease.state" -o tsv 2>/dev/null || echo "unknown")
+          if [ "$LEASE" = "leased" ]; then
+            LAST_MOD=$(az storage blob show \
+              --account-name ${{ vars.TFSTATE_STORAGE_ACCOUNT }} \
+              --container-name tfstate-stage \
+              --blob-name "service-agreements/stage/terraform.tfstate" \
+              --auth-mode login \
+              --query "properties.lastModified" -o tsv 2>/dev/null || echo "")
+            AGE=$(( $(date +%s) - $(date -d "$LAST_MOD" +%s 2>/dev/null || echo $(date +%s)) ))
+            if [ "$AGE" -gt 900 ]; then
+              echo "::warning::Lock held for ${AGE}s (>15 min)  considered stale. Breaking lease."
+              az storage blob lease break \
+                --account-name ${{ vars.TFSTATE_STORAGE_ACCOUNT }} \
+                --container-name tfstate-stage \
+                --blob-name "service-agreements/stage/terraform.tfstate" \
+                --auth-mode login
+              echo "Lock released."
+            else
+              echo "::notice::Lock held for ${AGE}s  may be an active apply. Proceeding; -lock-timeout will handle contention."
+            fi
+          else
+            echo "No active lock. Lease state: $LEASE"
+          fi
+
+      - name: Terraform Init
+        run: terraform init -backend-config=../../backend-config/stage.backend.hcl
+
+      - name: Download plan
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: tfplan-stage-${{ github.run_id }}
+          path: infra/terraform/environments/stage
+
+      - name: Terraform Apply (with retry)
+        id: apply
+        run: |
+          MAX_RETRIES=3
+          RETRY_COUNT=0
+
+          while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
+            echo "Attempt $((RETRY_COUNT + 1)) of $MAX_RETRIES"
+
+            if [ $RETRY_COUNT -eq 0 ]; then
+              PLAN_FILE="tfplan"
+            else
+              echo "Re-planning after failed attempt..."
+              if ! terraform plan -input=false -refresh=true -var-file=../../shared.tfvars -out=tfplan_retry -no-color -lock-timeout=5m > retry_plan_output.txt 2>&1; then
+                cat retry_plan_output.txt
+                echo "::error::Re-plan failed - aborting apply"
+                exit 1
+              fi
+              cat retry_plan_output.txt
+              terraform show -no-color tfplan_retry > retry_plan_show.txt 2>&1 || true
+              PLAN_FILE="tfplan_retry"
+            fi
+
+            if terraform apply -auto-approve -input=false "$PLAN_FILE"; then
+              echo "Apply succeeded on attempt $((RETRY_COUNT + 1))"
+              exit 0
+            else
+              EXIT_CODE=$?
+            fi
+
+            RETRY_COUNT=$((RETRY_COUNT + 1))
+
+            if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then
+              echo "Apply failed with exit code $EXIT_CODE. Retrying in 10 seconds..."
+              sleep 10
+            else
+              echo "::error::Apply failed after $MAX_RETRIES attempts"
+              exit $EXIT_CODE
+            fi
+          done
+
+      - name: Refresh State
+        if: steps.apply.outcome == 'success'
+        run: terraform apply -refresh-only -auto-approve -input=false -var-file=../../shared.tfvars
+
+      - name: Upload retry plan (if any)
+        if: always() && hashFiles('infra/terraform/environments/stage/retry_plan_show.txt') != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: tfplan-retry-stage-${{ github.run_id }}
+          path: |
+            infra/terraform/environments/stage/retry_plan_output.txt
+            infra/terraform/environments/stage/retry_plan_show.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Deployment summary
+        if: always()
+        env:
+          ENV_NAME: stage
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+        run: |
+          if [ "$APPLY_OUTCOME" = "success" ]; then
+            STATUS=" SUCCESS"
+          else
+            STATUS=" FAILED"
+          fi
+          {
+            echo "# Terraform Apply Summary"
+            echo ""
+            echo "| Property | Value |"
+            echo "|----------|-------|"
+            echo "| **Environment** | \`${ENV_NAME}\` |"
+            echo "| **Status** | ${STATUS} |"
+            echo "| **Commit** | \`${{ github.sha }}\` |"
+            echo "| **Actor** | @${{ github.actor }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================================
+  # PROD ENVIRONMENT
+  # ============================================================================
+
+  terraform-plan-prod:
+    name: 3. Prod - Terraform Plan
+    needs: detect-environments
+    if: |
+      needs.detect-environments.outputs.should_run == 'true'
+      && contains(fromJSON(needs.detect-environments.outputs.environments), 'prod')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra/terraform/environments/prod
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.PROD_SUBSCRIPTION_ID }}
+
+      - name: Set ARM environment variables
+        run: |
+          echo "ARM_CLIENT_ID=${{ vars.AZURE_CLIENT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_SUBSCRIPTION_ID=${{ env.PROD_SUBSCRIPTION_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_TENANT_ID=${{ vars.AZURE_TENANT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_USE_OIDC=true" >> "$GITHUB_ENV"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform Init
+        run: terraform init -backend-config=../../backend-config/prod.backend.hcl
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        continue-on-error: true
+        run: |
+          set +e
+          terraform plan -input=false -refresh=true -var-file=../../shared.tfvars -out=tfplan -no-color -lock-timeout=5m > plan_output.txt 2>&1
+          PLAN_EXIT=$?
+          set -e
+          if grep -q "Error acquiring the state lock" plan_output.txt 2>/dev/null; then
+            echo "::error::Terraform state is locked. A previous run may not have completed cleanly. Check the Azure backend for a stale lock and run 'terraform force-unlock <LOCK_ID>'."
+          fi
+          cat plan_output.txt
+          exit $PLAN_EXIT
+
+      - name: Post plan summary
+        if: always()
+        env:
+          ENV_NAME: prod
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+        run: |
+          PLAN_OUTPUT=$(cat plan_output.txt 2>/dev/null || echo "no plan output captured")
+
+          EXECUTION_PLAN_START=$(echo "$PLAN_OUTPUT" | grep -n "Terraform used the selected providers to generate the following execution" | head -1 | cut -d: -f1 || true)
+          if [ -n "$EXECUTION_PLAN_START" ]; then
+            FILTERED_PLAN=$(tail -n +${EXECUTION_PLAN_START} plan_output.txt)
+          else
+            FILTERED_PLAN="$PLAN_OUTPUT"
+          fi
+
+          MAX_SUMMARY_LINES=400
+          TOTAL_LINES=$(printf '%s\n' "$FILTERED_PLAN" | wc -l)
+          if [ "$TOTAL_LINES" -gt "$MAX_SUMMARY_LINES" ]; then
+            DROPPED=$((TOTAL_LINES - MAX_SUMMARY_LINES))
+            FILTERED_PLAN_TAIL=$(printf '%s\n' "$FILTERED_PLAN" | tail -n "$MAX_SUMMARY_LINES")
+            FILTERED_PLAN=$(printf '... [truncated %d earlier lines - see workflow logs and tfplan artifact for full output] ...\n%s\n' "$DROPPED" "$FILTERED_PLAN_TAIL")
+          fi
+
+          ADD_COUNT=$(echo "$PLAN_OUTPUT" | grep -o 'Plan: [0-9]* to add' | grep -o '[0-9]*' | head -1 || echo "0")
+          CHANGE_COUNT=$(echo "$PLAN_OUTPUT" | grep -o '[0-9]* to change' | grep -o '[0-9]*' | head -1 || echo "0")
+          DESTROY_COUNT=$(echo "$PLAN_OUTPUT" | grep -o '[0-9]* to destroy' | grep -o '[0-9]*' | head -1 || echo "0")
+
+          if [ "$PLAN_OUTCOME" = "success" ]; then
+            STATUS_EMOJI="[OK]"; STATUS_TEXT="**SUCCESS**"
+          else
+            STATUS_EMOJI="[FAIL]"; STATUS_TEXT="**FAILED**"
+          fi
+
+          if [ "$ADD_COUNT" = "0" ] && [ "$CHANGE_COUNT" = "0" ] && [ "$DESTROY_COUNT" = "0" ]; then
+            HAS_CHANGES=false
+          else
+            HAS_CHANGES=true
+          fi
+
+          {
+            echo "## ${STATUS_EMOJI} Terraform Plan - \`${ENV_NAME}\` Environment"
+            echo ""
+            echo "###  Plan Status"
+            echo "${STATUS_TEXT}"
+            echo ""
+            echo "###  Changes Summary"
+            if [ "$HAS_CHANGES" = true ]; then
+              echo ""
+              echo "| Action | Count |"
+              echo "|--------|-------|"
+              echo "|  Add | ${ADD_COUNT} |"
+              echo "|  Change | ${CHANGE_COUNT} |"
+              echo "|  Destroy | ${DESTROY_COUNT} |"
+            else
+              echo ""
+              echo ">  **No changes detected** - Infrastructure is up to date."
+            fi
+            echo ""
+            echo "<details><summary><b> View Terraform Execution Plan</b></summary>"
+            echo ""
+            echo '```terraform'
+            echo "$FILTERED_PLAN"
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "---"
+            echo ""
+            echo "<details><summary> Metadata</summary>"
+            echo ""
+            echo "| Property | Value |"
+            echo "|----------|-------|"
+            echo "| **Environment** | \`${ENV_NAME}\` |"
+            echo "| **Pusher** | @${{ github.actor }} |"
+            echo "| **Action** | \`${{ github.event_name }}\` |"
+            echo "| **Workflow** | \`${{ github.workflow }}\` |"
+            echo "| **Terraform Version** | \`${{ env.TERRAFORM_VERSION }}\` |"
+            echo "| **Commit** | \`${{ github.sha }}\` |"
+            echo ""
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload plan artifact
+        if: steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          if-no-files-found: error
+          name: tfplan-prod-${{ github.run_id }}
+          path: infra/terraform/environments/prod/tfplan
+          retention-days: 1
+
+      - name: Fail if plan failed
+        if: steps.plan.outcome == 'failure'
+        run: |
+          echo "::error::Terraform plan failed for prod - see step summary"
+          exit 1
+
+  terraform-apply-prod:
+    name: 3. Prod - Terraform Apply
+    needs:
+      - detect-environments
+      - terraform-plan-prod
+    if: needs.detect-environments.outputs.plan_only != 'true'
+    runs-on: ubuntu-latest
+    environment: prod
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra/terraform/environments/prod
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.PROD_SUBSCRIPTION_ID }}
+
+      - name: Set ARM environment variables
+        run: |
+          echo "ARM_CLIENT_ID=${{ vars.AZURE_CLIENT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_SUBSCRIPTION_ID=${{ env.PROD_SUBSCRIPTION_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_TENANT_ID=${{ vars.AZURE_TENANT_ID }}" >> "$GITHUB_ENV"
+          echo "ARM_USE_OIDC=true" >> "$GITHUB_ENV"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Break stale Terraform state lock (if any)
+        shell: bash
+        run: |
+          LEASE=$(az storage blob show \
+            --account-name ${{ vars.TFSTATE_STORAGE_ACCOUNT }} \
+            --container-name tfstate-prod \
+            --blob-name "service-agreements/prod/terraform.tfstate" \
+            --auth-mode login \
+            --query "properties.lease.state" -o tsv 2>/dev/null || echo "unknown")
+          if [ "$LEASE" = "leased" ]; then
+            LAST_MOD=$(az storage blob show \
+              --account-name ${{ vars.TFSTATE_STORAGE_ACCOUNT }} \
+              --container-name tfstate-prod \
+              --blob-name "service-agreements/prod/terraform.tfstate" \
+              --auth-mode login \
+              --query "properties.lastModified" -o tsv 2>/dev/null || echo "")
+            AGE=$(( $(date +%s) - $(date -d "$LAST_MOD" +%s 2>/dev/null || echo $(date +%s)) ))
+            if [ "$AGE" -gt 900 ]; then
+              echo "::warning::Lock held for ${AGE}s (>15 min)  considered stale. Breaking lease."
+              az storage blob lease break \
+                --account-name ${{ vars.TFSTATE_STORAGE_ACCOUNT }} \
+                --container-name tfstate-prod \
+                --blob-name "service-agreements/prod/terraform.tfstate" \
+                --auth-mode login
+              echo "Lock released."
+            else
+              echo "::notice::Lock held for ${AGE}s  may be an active apply. Proceeding; -lock-timeout will handle contention."
+            fi
+          else
+            echo "No active lock. Lease state: $LEASE"
+          fi
+
+      - name: Terraform Init
+        run: terraform init -backend-config=../../backend-config/prod.backend.hcl
+
+      - name: Download plan
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: tfplan-prod-${{ github.run_id }}
+          path: infra/terraform/environments/prod
+
+      - name: Terraform Apply (with retry)
+        id: apply
+        run: |
+          MAX_RETRIES=3
+          RETRY_COUNT=0
+
+          while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
+            echo "Attempt $((RETRY_COUNT + 1)) of $MAX_RETRIES"
+
+            if [ $RETRY_COUNT -eq 0 ]; then
+              PLAN_FILE="tfplan"
+            else
+              echo "Re-planning after failed attempt..."
+              if ! terraform plan -input=false -refresh=true -var-file=../../shared.tfvars -out=tfplan_retry -no-color -lock-timeout=5m > retry_plan_output.txt 2>&1; then
+                cat retry_plan_output.txt
+                echo "::error::Re-plan failed - aborting apply"
+                exit 1
+              fi
+              cat retry_plan_output.txt
+              terraform show -no-color tfplan_retry > retry_plan_show.txt 2>&1 || true
+              PLAN_FILE="tfplan_retry"
+            fi
+
+            if terraform apply -auto-approve -input=false "$PLAN_FILE"; then
+              echo "Apply succeeded on attempt $((RETRY_COUNT + 1))"
+              exit 0
+            else
+              EXIT_CODE=$?
+            fi
+
+            RETRY_COUNT=$((RETRY_COUNT + 1))
+
+            if [ $RETRY_COUNT -lt $MAX_RETRIES ]; then
+              echo "Apply failed with exit code $EXIT_CODE. Retrying in 10 seconds..."
+              sleep 10
+            else
+              echo "::error::Apply failed after $MAX_RETRIES attempts"
+              exit $EXIT_CODE
+            fi
+          done
+
+      - name: Refresh State
+        if: steps.apply.outcome == 'success'
+        run: terraform apply -refresh-only -auto-approve -input=false -var-file=../../shared.tfvars
+
+      - name: Upload retry plan (if any)
+        if: always() && hashFiles('infra/terraform/environments/prod/retry_plan_show.txt') != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: tfplan-retry-prod-${{ github.run_id }}
+          path: |
+            infra/terraform/environments/prod/retry_plan_output.txt
+            infra/terraform/environments/prod/retry_plan_show.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Deployment summary
+        if: always()
+        env:
+          ENV_NAME: prod
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+        run: |
+          if [ "$APPLY_OUTCOME" = "success" ]; then
+            STATUS=" SUCCESS"
+          else
+            STATUS=" FAILED"
+          fi
+          {
+            echo "# Terraform Apply Summary"
+            echo ""
+            echo "| Property | Value |"
+            echo "|----------|-------|"
+            echo "| **Environment** | \`${ENV_NAME}\` |"
+            echo "| **Status** | ${STATUS} |"
+            echo "| **Commit** | \`${{ github.sha }}\` |"
+            echo "| **Actor** | @${{ github.actor }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+

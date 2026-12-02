@@ -1,0 +1,8 @@
+name: telecom_audit_anomalies
+channels:
+  - snowflake
+dependencies:
+  - streamlit
+  - pandas
+  - plotly
+  - snowflake-snowpark-python

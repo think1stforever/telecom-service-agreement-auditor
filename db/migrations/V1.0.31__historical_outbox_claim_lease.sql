@@ -1,0 +1,6 @@
+-- V1.0.31: make abandoned outbox sends reclaimable without duplicate ownership.
+USE DATABASE {{ database }};
+USE SCHEMA {{ schema }};
+
+ALTER TABLE SA_HIST_OUTBOX ADD COLUMN IF NOT EXISTS CLAIM_TOKEN VARCHAR(128);
+ALTER TABLE SA_HIST_OUTBOX ADD COLUMN IF NOT EXISTS CLAIM_LEASE_UNTIL TIMESTAMP_TZ;

@@ -1,0 +1,11 @@
+snowflake-snowpark-python>=1.20,<2.0
+schemachange>=3.6,<4.0
+
+# schemachange pins snowflake-connector-python<4.0, so the CVE-remediated
+# connector==4.7.1 cannot be pinned here. The env-reset admin tooling installs
+# its hardened connector from db/admin/env_reset/requirements.txt instead.
+# azure-* stay here because the env-reset unit tests run in this CI environment.
+azure-cosmos==4.9.0
+azure-identity==1.19.0
+azure-storage-blob==12.19.1
+

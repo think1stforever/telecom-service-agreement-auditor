@@ -1,0 +1,13 @@
+.git*
+.vscode
+.idea
+__pycache__
+.pytest_cache
+.venv
+venv
+local.settings.json
+tests
+*.md
+.flake8
+pytest.ini
+

@@ -1,0 +1,2 @@
+# Bump the timestamp below to force this environment through the Snowflake schema CI plan and apply on merge.
+_trigger = "2026-07-08T16:25"

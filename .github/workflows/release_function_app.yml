@@ -1,0 +1,198 @@
+# ----------------------------------------------------------------------------
+# Promotion flow: snowflake-plan (stage + prod) -> [stage approval] ->
+#                 snowflake-apply-stage -> deploy-stage ->
+#                 [prod approval] ->
+#                 snowflake-apply-prod -> deploy-prod
+#
+# Triggered when a GitHub Release is published. The release TAG NAME must be
+# the run id of a "3. Deploy Function App" run on main (printed in that run's
+# job summary). This workflow downloads the "function-release" artifact built
+# by that run and promotes the SAME bytes through stage -> prod -- it does NOT
+# rebuild. This guarantees the artifact deployed to stage/prod is the exact
+# one already built and deployed to dev.
+#
+# Snowflake schema migrations run BEFORE the function deploy for each env,
+# so the database is always ahead of the code (safe rollout order).
+#
+# The "prod" environment should have a required-reviewers protection rule so
+# the prod deploy waits for manual approval after stage succeeds.
+#
+# For dev deploys, see deploy_function_app.yml (auto-triggers on push to main).
+# ----------------------------------------------------------------------------
+name: 5. Promote to Stage & Prod
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+  pull-requests: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  resolve-build:
+    name: Resolve Build Run Id
+    runs-on: ubuntu-latest
+    outputs:
+      run_id: ${{ steps.resolve.outputs.run_id }}
+    steps:
+      - name: Validate release tag references a successful main deploy run
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.release.tag_name }}"
+
+          # 1) Must be a numeric workflow run id
+          if ! [[ "$TAG" =~ ^[0-9]+$ ]]; then
+            echo "::error::Release tag '$TAG' is not a numeric run id. Set the tag to the run id printed in the '3. Deploy Function App' run summary."
+            exit 1
+          fi
+
+          # 2) Look up the run and verify it is the expected workflow,
+          #    on main, completed, and successful  so we never promote an
+          #    unreviewed, non-main, or failed build.
+          API="${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}/actions/runs/${TAG}"
+          HTTP=$(curl -sS -o run.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$API")
+          if [ "$HTTP" != "200" ]; then
+            echo "::error::Run id $TAG not found (HTTP $HTTP). Use a run id from a '3. Deploy Function App' run on main."
+            exit 1
+          fi
+
+          WF_PATH=$(jq -r '.path' run.json)
+          BRANCH=$(jq -r '.head_branch' run.json)
+          STATUS=$(jq -r '.status' run.json)
+          CONCLUSION=$(jq -r '.conclusion' run.json)
+          EVENT=$(jq -r '.event' run.json)
+          echo "run=$TAG workflow=$WF_PATH branch=$BRANCH event=$EVENT status=$STATUS conclusion=$CONCLUSION"
+
+          if [ "$WF_PATH" != ".github/workflows/deploy_function_app.yml" ]; then
+            echo "::error::Run $TAG is from '$WF_PATH', not the deploy workflow (.github/workflows/deploy_function_app.yml)."
+            exit 1
+          fi
+          if [ "$BRANCH" != "main" ]; then
+            echo "::error::Run $TAG ran on branch '$BRANCH', not 'main'. Only main builds may be promoted."
+            exit 1
+          fi
+          if [ "$EVENT" != "push" ]; then
+            echo "::error::Run $TAG was triggered by '$EVENT', not 'push'. Only the automatic dev deploy (push to main) may be promoted  a manual workflow_dispatch run may have targeted stage/prod and was never deployed to dev."
+            exit 1
+          fi
+          if [ "$STATUS" != "completed" ] || [ "$CONCLUSION" != "success" ]; then
+            echo "::error::Run $TAG did not succeed (status=$STATUS, conclusion=$CONCLUSION). Only successful builds may be promoted."
+            exit 1
+          fi
+
+          echo "run_id=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Promoting artifact from successful main deploy run: $TAG"
+
+  #  PLAN PHASE (no gate) 
+  # Plans run freely so reviewers can see what will change before approving.
+  snowflake-plan-stage:
+    name: Snowflake Schema Plan (stage)
+    needs: resolve-build
+    uses: ./.github/workflows/deploy_snowflake_schema.yml
+    with:
+      environment: stage
+      plan_only: true
+    secrets: inherit
+
+  snowflake-plan-prod:
+    name: Snowflake Schema Plan (prod)
+    needs: resolve-build
+    uses: ./.github/workflows/deploy_snowflake_schema.yml
+    with:
+      environment: prod
+      plan_only: true
+    secrets: inherit
+
+  #  STAGE (gated) 
+  # Reviewer approves after seeing both plan summaries. Schema runs first, then
+  # function deploy  all under one environment gate (one approval).
+  snowflake-stage:
+    name: Snowflake Schema Apply (stage)
+    needs: [resolve-build, snowflake-plan-stage, snowflake-plan-prod]
+    uses: ./.github/workflows/deploy_snowflake_schema.yml
+    with:
+      environment: stage
+    secrets: inherit
+
+  deploy-stage:
+    name: Deploy Function (stage)
+    runs-on: ubuntu-latest
+    needs: [resolve-build, snowflake-stage]
+    environment: stage
+    steps:
+      - name: Azure Login (OIDC)
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Download function package from build run
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: function-release
+          run-id: ${{ needs.resolve-build.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Deploy Function App (stage)
+        shell: bash
+        run: |
+          set -euo pipefail
+          az functionapp deploy \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --name "${{ vars.AZURE_FUNCTIONAPP_NAME }}" \
+            --src-path ./function-release.zip \
+            --type zip
+
+  #  PROD (gated) 
+  snowflake-prod:
+    name: Snowflake Schema Apply (prod)
+    needs: [resolve-build, deploy-stage]
+    uses: ./.github/workflows/deploy_snowflake_schema.yml
+    with:
+      environment: prod
+    secrets: inherit
+
+  deploy-prod:
+    name: Deploy Function (prod)
+    runs-on: ubuntu-latest
+    needs: [resolve-build, deploy-stage, snowflake-prod]
+    environment: prod
+    steps:
+      - name: Azure Login (OIDC)
+        uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Download function package from build run
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: function-release
+          run-id: ${{ needs.resolve-build.outputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Deploy Function App (prod)
+        shell: bash
+        run: |
+          set -euo pipefail
+          az functionapp deploy \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --name "${{ vars.AZURE_FUNCTIONAPP_NAME }}" \
+            --src-path ./function-release.zip \
+            --type zip

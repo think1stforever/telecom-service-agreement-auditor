@@ -50,6 +50,7 @@ env:
 jobs:
   detect-environments:
     name: Determine Target Environments
+    if: vars.SNOWFLAKE_ACCOUNT != '' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call'
     runs-on: ubuntu-latest
     outputs:
       environments: ${{ steps.detect.outputs.environments }}
